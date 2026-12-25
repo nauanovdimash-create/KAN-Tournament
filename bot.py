@@ -5,7 +5,7 @@ from aiogram.filters import CommandStart
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 import os
 
-TOKEN = os.getenv("9164042798:AAG9gVqv4j25Mb2uf_yVLI8JbFuSUfWZj8I")
+TOKEN = os.getenv("BOT_TOKEN")
 
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN не задан!")
