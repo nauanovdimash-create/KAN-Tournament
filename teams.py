@@ -81,11 +81,21 @@ class TeamStore:
         with closing(self.connect()) as db:
             return db.execute("SELECT 1 FROM teams WHERE name_key = ?", (name.casefold(),)).fetchone() is not None
 
+    @staticmethod
+    def check_players(db, players, exclude_id=0):
+        ids = [p["id"].lstrip("0") or "0" for p in players]
+        if len(ids) != 5 or len(set(ids)) != 5:
+            raise ValueError("В составе нужны пять разных игроков")
+        for row in db.execute("SELECT players FROM teams WHERE status <> 'archived' AND id <> ?", (exclude_id,)):
+            if set(ids) & {p["id"].lstrip("0") or "0" for p in json.loads(row["players"])}:
+                raise ValueError("Игрок уже состоит в другой команде")
+
     def save(self, name, players, owner_id, username, logo=None):
         if len(players) != 5 or len({p["id"] for p in players}) != 5:
             raise ValueError("Нужны пять разных игроков")
         try:
             with closing(self.connect()) as db, db:
+                self.check_players(db, players)
                 cursor = db.execute(
                     "INSERT INTO teams (name, name_key, owner_id, username, players, logo) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
                     (name, name.casefold(), owner_id, username, json.dumps(players, ensure_ascii=False), logo),
@@ -138,6 +148,8 @@ class TeamStore:
                                  (team_id,)).fetchone()
                 if not row or row["archived_owner_id"] is None:
                     return False
+                players = self.decode(db.execute("SELECT * FROM teams WHERE id = ?", (team_id,)).fetchone())["players"]
+                self.check_players(db, players, team_id)
                 db.execute("""UPDATE teams SET owner_id = ?, name_key = ?, archived_owner_id = NULL,
                     status = 'pending', notified = 0 WHERE id = ?""",
                     (row["archived_owner_id"], row["name"].casefold(), team_id))
@@ -165,6 +177,7 @@ class TeamStore:
                                  (value, value.casefold(), team_id)).fetchone()
             else:
                 if field == "players":
+                    self.check_players(db, value, team_id)
                     value = json.dumps(value, ensure_ascii=False)
                 row = db.execute(f"UPDATE teams SET {field} = ? WHERE id = ? RETURNING id",
                                  (value, team_id)).fetchone()

@@ -10,6 +10,8 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            KeyboardButton, Message, ReplyKeyboardMarkup)
 
 from teams import PostgresTeamStore, TeamStore, parse_player
+from competition import Competition
+from competition_bot import register_competition
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -21,6 +23,7 @@ if database_url:
 else:
     log.warning("DATABASE_URL не задан. SQLite может потерять данные при деплое.")
     store = TeamStore(os.getenv("DB_PATH", "teams.sqlite3"))
+competition = Competition(store)
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 if ADMIN_ID and not ADMIN_ID.isdigit():
     raise RuntimeError("ADMIN_ID должен быть числовым Telegram ID")
@@ -76,6 +79,9 @@ def inline(rows):
     ])
 
 
+register_competition(dp, store, competition, is_admin)
+
+
 async def show_team(message, team):
     if team.get("logo"):
         await message.answer_photo(team["logo"], caption=team_text(team))
@@ -109,6 +115,7 @@ async def manage(message: Message, state: FSMContext):
             if len(parts) < 2 or not 2 <= len(message.text.split(maxsplit=1)[1]) <= 80:
                 raise ValueError
             tid = store.create_tournament(message.text.split(maxsplit=1)[1])
+            competition.log_action(message.from_user.id, f"create tournament={tid}")
             await message.answer(f"Турнир #{tid} создан. Открой /tournaments.")
             return
         if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 18:
@@ -126,11 +133,20 @@ async def manage(message: Message, state: FSMContext):
         elif cmd in ("/tadd", "/tremove"):
             if not tail.isascii() or not tail.isdigit() or len(tail) > 18:
                 raise ValueError
+            if competition.started(ident):
+                await message.answer("Состав участников после создания сетки менять нельзя.")
+                return
             ok = (store.add_entry if cmd == "/tadd" else store.remove_entry)(ident, int(tail))
         else:
             team = store.get_team(ident)
             if not team:
                 await message.answer("Команда не найдена.")
+                return
+            if cmd in ("/archive", "/edit") and competition.team_in_matches(ident, active_only=True):
+                await message.answer("Команда участвует в незавершённом турнире.")
+                return
+            if cmd == "/delete" and competition.team_in_matches(ident):
+                await message.answer("Команда есть в истории матчей. Можно архивировать после завершения турнира.")
                 return
             if cmd == "/logo":
                 await state.set_state(Interaction.admin_logo)
@@ -171,6 +187,8 @@ async def manage(message: Message, state: FSMContext):
             else:
                 raise ValueError
         await message.answer("✅ Готово." if ok else "Не найдено, уже добавлено или действие недоступно.")
+        if ok:
+            competition.log_action(message.from_user.id, f"{cmd} id={ident}")
     except (ValueError, OverflowError) as exc:
         if str(exc) == "У капитана уже есть команда или название занято":
             await message.answer(str(exc) + ".")
@@ -194,26 +212,42 @@ async def delete_confirmation(query: CallbackQuery):
     except ValueError:
         await query.answer("Некорректный ID.", show_alert=True)
         return
+    if competition.team_in_matches(team_id):
+        await query.answer("Команда есть в истории матчей. Удаление недоступно.", show_alert=True)
+        return
     deleted = store.delete_team(team_id)
+    if deleted:
+        competition.cleanup_team(team_id)
+        competition.log_action(query.from_user.id, f"delete team={team_id}")
     await query.message.edit_reply_markup(reply_markup=None)
     await query.answer("Команда удалена." if deleted else "Команда уже удалена.", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("adm_t:") | F.data.startswith("adm_add:") |
-                   F.data.startswith("adm_pick:") | F.data.startswith("view_t:"))
+                   F.data.startswith("adm_pick:") | F.data.startswith("view_t:") |
+                   F.data.startswith("join_t:"))
 async def tournament_callback(query: CallbackQuery):
     bits = query.data.split(":")
-    if bits[0] != "view_t" and not is_admin(query.from_user):
+    if bits[0] not in ("view_t", "join_t") and not is_admin(query.from_user):
         await query.answer("Нет доступа.", show_alert=True)
         return
     try:
         tid = int(bits[1])
         tournament = store.tournament(tid)
-        if not tournament or (bits[0] == "view_t" and not tournament["active"]):
+        if not tournament or (bits[0] in ("view_t", "join_t") and not tournament["active"]):
             await query.answer("Турнир недоступен.", show_alert=True)
             return
+        if bits[0] == "join_t":
+            ok = competition.apply(tid, query.from_user.id, int(ADMIN_ID or 0))
+            await query.answer("Заявка отправлена." if ok else "Заявка уже есть или подача недоступна.", show_alert=True)
+            return
         if bits[0] == "adm_add":
+            if competition.started(tid):
+                await query.answer("Сетка уже создана.", show_alert=True)
+                return
             ok = store.add_entry(tid, int(bits[2]))
+            if ok:
+                competition.log_action(query.from_user.id, f"add tournament={tid} team={bits[2]}")
             await query.answer("Добавлено." if ok else "Недоступно или уже добавлено.", show_alert=True)
             return
         if bits[0] == "adm_pick":
@@ -230,7 +264,12 @@ async def tournament_callback(query: CallbackQuery):
             teams = store.participants(tid)
             text = f"🏆 {tournament['name']}\n" + ("\n".join(f"#{t['id']} {t['name']}" for t in teams) or "Команд пока нет.")
             rows = [[("➕ Добавить команду", f"adm_pick:{tid}:1")]]
-            await query.message.answer(text, reply_markup=inline(rows) if bits[0] == "adm_t" and tournament["active"] else None)
+            markup = inline(rows) if bits[0] == "adm_t" and tournament["active"] else None
+            if bits[0] == "view_t":
+                text += f"\nСетка и расписание — /bracket {tid}"
+                if not competition.started(tid):
+                    markup = inline([[("📝 Подать заявку", f"join_t:{tid}")]])
+            await query.message.answer(text, reply_markup=markup)
         await query.answer()
     except (ValueError, IndexError):
         await query.answer("Некорректная кнопка.", show_alert=True)
@@ -265,6 +304,7 @@ async def admin_commands(message: Message):
             "/tclose ID и /topen ID — закрыть и открыть\n"
             "/reply Telegram_ID текст — ответить в поддержку\n"
             "/admin — эта справка\n\n"
+            "/thelp — управление матчами и турнирами\n"
             "Для следующей страницы списка используй /teams 2 или /pending 2."
         )
         return
@@ -293,6 +333,7 @@ async def admin_commands(message: Message):
     if not team:
         await message.answer("Заявка не найдена или уже рассмотрена.")
         return
+    competition.log_action(message.from_user.id, f"{command} team={team['id']}")
     await message.answer(f"Заявка #{team['id']}: {STATUS[status]}.")
     try:
         await message.bot.send_message(team["owner_id"], f"Команда «{team['name']}»: {STATUS[status]}.")
@@ -337,7 +378,7 @@ async def menu(message: Message, state: FSMContext):
     elif message.text == "🏆 Турниры":
         tournaments = store.tournaments()
         rows = [[(t["name"], f"view_t:{t['id']}")] for t in tournaments]
-        await message.answer("Выбери действующий турнир." if rows else "Действующих турниров пока нет.",
+        await message.answer("Выбери турнир. Капитаны могут подать заявку через /join ID." if rows else "Действующих турниров пока нет.",
                              reply_markup=inline(rows) if rows else MENU)
     elif message.text == "📊 Рейтинг":
         teams = store.ranking()
@@ -410,9 +451,9 @@ async def confirm_step(message: Message, state: FSMContext):
     user = message.from_user
     try:
         team_id = store.save(data["name"], data["players"], user.id, user.username, data["logo"])
-    except ValueError:
+    except ValueError as exc:
         await state.clear()
-        await message.answer("Команда или название уже зарегистрированы. Проверь «Мои команды».",
+        await message.answer(f"{exc}. Проверь состав или «Мои команды».",
                              reply_markup=MENU)
         return
     await state.clear()
@@ -481,6 +522,21 @@ async def deliver_notifications(bot: Bot):
         await asyncio.sleep(15)
 
 
+async def deliver_tournament_notices(bot: Bot):
+    while True:
+        try:
+            competition.reminders()
+            for notice in competition.notices():
+                try:
+                    await bot.send_message(notice["recipient"], notice["body"])
+                    competition.sent(notice["id"])
+                except Exception:
+                    log.warning("Не удалось доставить уведомление %s", notice["id"])
+        except Exception:
+            log.exception("Ошибка очереди турнирных уведомлений")
+        await asyncio.sleep(15)
+
+
 async def main():
     token = os.getenv("BOT_TOKEN")
     if not token:
@@ -488,12 +544,14 @@ async def main():
     store.seed_first_tournament()
     bot = Bot(token=token)
     worker = asyncio.create_task(deliver_notifications(bot))
+    tournament_worker = asyncio.create_task(deliver_tournament_notices(bot))
     try:
         log.info("KAN TOURNAMENT BOT запущен")
         await dp.start_polling(bot)
     finally:
         worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
+        tournament_worker.cancel()
+        await asyncio.gather(worker, tournament_worker, return_exceptions=True)
         await bot.session.close()
 
 
