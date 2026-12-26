@@ -8,13 +8,18 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 
-from teams import TeamStore, parse_player
+from teams import PostgresTeamStore, TeamStore, parse_player
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 dp = Dispatcher()
 dp.message.filter(F.chat.type == "private")
-store = TeamStore(os.getenv("DB_PATH", "teams.sqlite3"))
+database_url = os.getenv("DATABASE_URL", "").strip()
+if database_url:
+    store = PostgresTeamStore(database_url)
+else:
+    log.warning("DATABASE_URL не задан. SQLite может потерять данные при деплое.")
+    store = TeamStore(os.getenv("DB_PATH", "teams.sqlite3"))
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 if ADMIN_ID and not ADMIN_ID.isdigit():
     raise RuntimeError("ADMIN_ID должен быть числовым Telegram ID")
