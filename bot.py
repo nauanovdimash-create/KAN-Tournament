@@ -83,7 +83,7 @@ async def show_team(message, team):
         await message.answer(team_text(team))
 
 
-@dp.message(Command("rename", "edit", "logo", "delete", "restore", "points",
+@dp.message(Command("rename", "edit", "logo", "archive", "archives", "delete", "restore", "points",
                     "tcreate", "tournaments", "tadd", "tremove", "tclose", "topen", "reply"))
 async def manage(message: Message, state: FSMContext):
     if not is_admin(message.from_user):
@@ -92,6 +92,13 @@ async def manage(message: Message, state: FSMContext):
     parts = message.text.split(maxsplit=2)
     cmd = parts[0].split("@")[0].lower()
     try:
+        if cmd == "/archives":
+            page = int(parts[1]) if len(parts) == 2 else 1
+            if not 1 <= page <= 100000 or len(parts) > 2:
+                raise ValueError
+            teams = store.archived_teams(page)
+            await message.answer("\n".join(f"#{t['id']} {t['name']}" for t in teams) or "Архив пуст.")
+            return
         if cmd == "/tournaments":
             rows = [[(f"#{t['id']} {t['name']} {'🟢' if t['active'] else '⚪'}", f"adm_t:{t['id']}")]
                     for t in store.tournaments(False)]
@@ -151,16 +158,45 @@ async def manage(message: Message, state: FSMContext):
                 if not tail.isascii() or not tail.isdigit() or len(tail) > 7:
                     raise ValueError
                 ok = store.update_team(ident, "points", int(tail))
-            elif cmd in ("/delete", "/restore"):
-                status = "archived" if cmd == "/delete" else "pending"
-                ok = store.update_team(ident, "status", status)
+            elif cmd == "/archive":
+                ok = store.archive_team(ident)
+            elif cmd == "/restore":
+                ok = store.restore_team(ident)
+            elif cmd == "/delete":
+                await message.answer(f"Удалить команду #{ident} «{team['name']}» навсегда? "
+                                     "Запись и участие в турнирах будут удалены.",
+                                     reply_markup=inline([[("🗑 Удалить навсегда", f"del_team:{ident}"),
+                                                           ("Отмена", "del_cancel:0")]]))
+                return
             else:
                 raise ValueError
         await message.answer("✅ Готово." if ok else "Не найдено, уже добавлено или действие недоступно.")
-    except (ValueError, OverflowError):
+    except (ValueError, OverflowError) as exc:
+        if str(exc) == "У капитана уже есть команда или название занято":
+            await message.answer(str(exc) + ".")
+            return
         await message.answer("Проверь формат команды. Справка /admin.")
     except store.integrity_errors:
         await message.answer("Такое название уже занято.")
+
+
+@dp.callback_query(F.data.startswith("del_team:") | F.data.startswith("del_cancel:"))
+async def delete_confirmation(query: CallbackQuery):
+    if not is_admin(query.from_user):
+        await query.answer("Нет доступа.", show_alert=True)
+        return
+    if query.data.startswith("del_cancel:"):
+        await query.message.edit_reply_markup(reply_markup=None)
+        await query.answer("Отменено.")
+        return
+    try:
+        team_id = int(query.data.split(":")[1])
+    except ValueError:
+        await query.answer("Некорректный ID.", show_alert=True)
+        return
+    deleted = store.delete_team(team_id)
+    await query.message.edit_reply_markup(reply_markup=None)
+    await query.answer("Команда удалена." if deleted else "Команда уже удалена.", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("adm_t:") | F.data.startswith("adm_add:") |
@@ -217,7 +253,9 @@ async def admin_commands(message: Message):
             "/rename ID название — переименовать\n"
             "/edit ID номер ник игровой_ID — изменить игрока\n"
             "/logo ID — заменить эмблему\n"
-            "/delete ID — убрать в архив\n"
+            "/archive ID — убрать в архив\n"
+            "/archives — список архива\n"
+            "/delete ID — удалить навсегда с подтверждением\n"
             "/restore ID — вернуть на рассмотрение\n"
             "/points ID число — установить очки\n"
             "/tcreate название — создать турнир\n"

@@ -63,6 +63,24 @@ class TeamTests(unittest.TestCase):
         self.assertFalse(self.store.add_entry(tournament, team))
         self.assertEqual(self.store.tournaments(), [])
 
+    def test_archive_allows_new_registration(self):
+        old = self.store.save("Alpha", self.players, 123, None)
+        self.store.review(old, "approved")
+        tournament = self.store.create_tournament("KAN 1")
+        self.store.add_entry(tournament, old)
+        self.assertTrue(self.store.archive_team(old))
+        self.assertIsNone(self.store.by_owner(123))
+        self.assertFalse(self.store.name_exists("Alpha"))
+        self.assertEqual(self.store.participants(tournament), [])
+        new = self.store.save("Alpha", self.players, 123, None)
+        with self.assertRaises(ValueError):
+            self.store.restore_team(old)
+        self.assertTrue(self.store.delete_team(new))
+        self.assertTrue(self.store.restore_team(old))
+        self.assertEqual(self.store.by_owner(123)["status"], "pending")
+        self.assertTrue(self.store.delete_team(old))
+        self.assertIsNone(self.store.get_team(old))
+
 
 if __name__ == "__main__":
     unittest.main()
