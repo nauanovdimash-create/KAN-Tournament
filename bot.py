@@ -6,7 +6,8 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
+from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+                           KeyboardButton, Message, ReplyKeyboardMarkup)
 
 from teams import PostgresTeamStore, TeamStore, parse_player
 
@@ -43,7 +44,13 @@ MENU_ITEMS = {"🏆 Турниры", "📝 Регистрация", "👥 Мои
 class Registration(StatesGroup):
     name = State()
     player = State()
+    logo = State()
     confirm = State()
+
+
+class Interaction(StatesGroup):
+    support = State()
+    admin_logo = State()
 
 
 def team_text(team):
@@ -54,7 +61,143 @@ def team_text(team):
     return "\n".join(lines)
 
 
-STATUS = {"pending": "На рассмотрении", "approved": "Одобрена", "rejected": "Отклонена"}
+STATUS = {"pending": "На рассмотрении", "approved": "Одобрена", "rejected": "Отклонена",
+          "archived": "В архиве"}
+
+
+def is_admin(user):
+    return bool(ADMIN_ID and user and str(user.id) == ADMIN_ID)
+
+
+def inline(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
+        for row in rows
+    ])
+
+
+async def show_team(message, team):
+    if team.get("logo"):
+        await message.answer_photo(team["logo"], caption=team_text(team))
+    else:
+        await message.answer(team_text(team))
+
+
+@dp.message(Command("rename", "edit", "logo", "delete", "restore", "points",
+                    "tcreate", "tournaments", "tadd", "tremove", "tclose", "topen", "reply"))
+async def manage(message: Message, state: FSMContext):
+    if not is_admin(message.from_user):
+        await message.answer("Нет доступа.")
+        return
+    parts = message.text.split(maxsplit=2)
+    cmd = parts[0].split("@")[0].lower()
+    try:
+        if cmd == "/tournaments":
+            rows = [[(f"#{t['id']} {t['name']} {'🟢' if t['active'] else '⚪'}", f"adm_t:{t['id']}")]
+                    for t in store.tournaments(False)]
+            await message.answer("Выбери турнир." if rows else "Турниров пока нет.",
+                                 reply_markup=inline(rows) if rows else None)
+            return
+        if cmd == "/tcreate":
+            if len(parts) < 2 or not 2 <= len(message.text.split(maxsplit=1)[1]) <= 80:
+                raise ValueError
+            tid = store.create_tournament(message.text.split(maxsplit=1)[1])
+            await message.answer(f"Турнир #{tid} создан. Открой /tournaments.")
+            return
+        if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 18:
+            raise ValueError
+        ident = int(parts[1])
+        tail = parts[2] if len(parts) > 2 else ""
+        if cmd == "/reply":
+            if not tail:
+                raise ValueError
+            await message.bot.send_message(ident, f"📞 Поддержка KAN\n{tail}")
+            await message.answer("Ответ отправлен.")
+            return
+        if cmd in ("/topen", "/tclose"):
+            ok = store.set_tournament_active(ident, cmd == "/topen")
+        elif cmd in ("/tadd", "/tremove"):
+            if not tail.isascii() or not tail.isdigit() or len(tail) > 18:
+                raise ValueError
+            ok = (store.add_entry if cmd == "/tadd" else store.remove_entry)(ident, int(tail))
+        else:
+            team = store.get_team(ident)
+            if not team:
+                await message.answer("Команда не найдена.")
+                return
+            if cmd == "/logo":
+                await state.set_state(Interaction.admin_logo)
+                await state.update_data(team_id=ident)
+                await message.answer("Отправь новое фото эмблемы.", reply_markup=CANCEL)
+                return
+            if cmd == "/rename":
+                if not 2 <= len(tail) <= 40:
+                    raise ValueError
+                ok = store.update_team(ident, "name", tail)
+            elif cmd == "/edit":
+                fields = tail.split(maxsplit=1)
+                if len(fields) != 2 or fields[0] not in ("1", "2", "3", "4", "5"):
+                    raise ValueError
+                player = parse_player(fields[1])
+                if not player:
+                    raise ValueError
+                players = team["players"]
+                index = int(fields[0]) - 1
+                if any(p["id"] == player["id"] for i, p in enumerate(players) if i != index):
+                    raise ValueError
+                players[index] = player
+                ok = store.update_team(ident, "players", players)
+            elif cmd == "/points":
+                if not tail.isascii() or not tail.isdigit() or len(tail) > 7:
+                    raise ValueError
+                ok = store.update_team(ident, "points", int(tail))
+            elif cmd in ("/delete", "/restore"):
+                status = "archived" if cmd == "/delete" else "pending"
+                ok = store.update_team(ident, "status", status)
+            else:
+                raise ValueError
+        await message.answer("✅ Готово." if ok else "Не найдено, уже добавлено или действие недоступно.")
+    except (ValueError, OverflowError):
+        await message.answer("Проверь формат команды. Справка /admin.")
+    except store.integrity_errors:
+        await message.answer("Такое название уже занято.")
+
+
+@dp.callback_query(F.data.startswith("adm_t:") | F.data.startswith("adm_add:") |
+                   F.data.startswith("adm_pick:") | F.data.startswith("view_t:"))
+async def tournament_callback(query: CallbackQuery):
+    bits = query.data.split(":")
+    if bits[0] != "view_t" and not is_admin(query.from_user):
+        await query.answer("Нет доступа.", show_alert=True)
+        return
+    try:
+        tid = int(bits[1])
+        tournament = store.tournament(tid)
+        if not tournament or (bits[0] == "view_t" and not tournament["active"]):
+            await query.answer("Турнир недоступен.", show_alert=True)
+            return
+        if bits[0] == "adm_add":
+            ok = store.add_entry(tid, int(bits[2]))
+            await query.answer("Добавлено." if ok else "Недоступно или уже добавлено.", show_alert=True)
+            return
+        if bits[0] == "adm_pick":
+            page = int(bits[2])
+            teams = store.approved_teams(page)
+            rows = [[(t["name"], f"adm_add:{tid}:{t['id']}")] for t in teams]
+            if page > 1:
+                rows.append([("⬅️", f"adm_pick:{tid}:{page-1}")])
+            if len(teams) == 10:
+                rows.append([("➡️", f"adm_pick:{tid}:{page+1}")])
+            await query.message.answer("Выбери одобренную команду." if teams else "Одобренных команд нет.",
+                                       reply_markup=inline(rows) if rows else None)
+        else:
+            teams = store.participants(tid)
+            text = f"🏆 {tournament['name']}\n" + ("\n".join(f"#{t['id']} {t['name']}" for t in teams) or "Команд пока нет.")
+            rows = [[("➕ Добавить команду", f"adm_pick:{tid}:1")]]
+            await query.message.answer(text, reply_markup=inline(rows) if bits[0] == "adm_t" and tournament["active"] else None)
+        await query.answer()
+    except (ValueError, IndexError):
+        await query.answer("Некорректная кнопка.", show_alert=True)
 
 
 @dp.message(Command("admin", "pending", "teams", "approve", "reject"))
@@ -68,9 +211,21 @@ async def admin_commands(message: Message):
         await message.answer(
             "🔐 Панель администратора\n"
             "/pending — заявки на рассмотрении\n"
-            "/teams — все команды\n"
+            "/teams — одобренные команды\n"
             "/approve ID — одобрить заявку\n"
             "/reject ID — отклонить заявку\n"
+            "/rename ID название — переименовать\n"
+            "/edit ID номер ник игровой_ID — изменить игрока\n"
+            "/logo ID — заменить эмблему\n"
+            "/delete ID — убрать в архив\n"
+            "/restore ID — вернуть на рассмотрение\n"
+            "/points ID число — установить очки\n"
+            "/tcreate название — создать турнир\n"
+            "/tournaments — выбрать турнир и добавить команды\n"
+            "/tadd турнир_ID команда_ID — добавить\n"
+            "/tremove турнир_ID команда_ID — убрать\n"
+            "/tclose ID и /topen ID — закрыть и открыть\n"
+            "/reply Telegram_ID текст — ответить в поддержку\n"
             "/admin — эта справка\n\n"
             "Для следующей страницы списка используй /teams 2 или /pending 2."
         )
@@ -83,7 +238,7 @@ async def admin_commands(message: Message):
         except ValueError:
             await message.answer("Укажи номер страницы, например /teams 2.")
             return
-        teams = store.list_teams(page, pending_only=command == "/pending")
+        teams = store.list_teams(page, pending_only=True) if command == "/pending" else store.approved_teams(page)
         if not teams:
             await message.answer("На этой странице команд нет.")
             return
@@ -136,8 +291,23 @@ async def menu(message: Message, state: FSMContext):
         await message.answer("Введи название команды (2–40 символов).", reply_markup=CANCEL)
     elif message.text == "👥 Мои команды":
         team = store.by_owner(message.from_user.id)
-        await message.answer(team_text(team) + f"\nСтатус: {STATUS.get(team['status'], team['status'])}."
-                             if team else "У тебя пока нет сохранённой команды.", reply_markup=MENU)
+        if team:
+            await show_team(message, team)
+            await message.answer(f"Статус: {STATUS.get(team['status'], team['status'])}.", reply_markup=MENU)
+        else:
+            await message.answer("У тебя пока нет сохранённой команды.", reply_markup=MENU)
+    elif message.text == "🏆 Турниры":
+        tournaments = store.tournaments()
+        rows = [[(t["name"], f"view_t:{t['id']}")] for t in tournaments]
+        await message.answer("Выбери действующий турнир." if rows else "Действующих турниров пока нет.",
+                             reply_markup=inline(rows) if rows else MENU)
+    elif message.text == "📊 Рейтинг":
+        teams = store.ranking()
+        text = "\n".join(f"{i}. {t['name']} — {t['points']} очк." for i, t in enumerate(teams, 1))
+        await message.answer("📊 Рейтинг команд\n" + (text or "Пока нет одобренных команд."), reply_markup=MENU)
+    elif message.text == "📞 Поддержка":
+        await state.set_state(Interaction.support)
+        await message.answer("Напиши сообщение или пришли фото. Оно поступит администратору.", reply_markup=CANCEL)
     else:
         answers = {
             "🏆 Турниры": "Список турниров пока не открыт.",
@@ -177,9 +347,20 @@ async def player_step(message: Message, state: FSMContext):
     if len(players) < 5:
         await message.answer(f"Игрок {len(players)}/5 добавлен. Введи ник и ID игрока {len(players) + 1}.")
         return
+    await state.set_state(Registration.logo)
+    await message.answer("Пришли фото эмблемы или логотипа команды как фотографию.")
+
+
+@dp.message(Registration.logo)
+async def logo_step(message: Message, state: FSMContext):
+    if not message.photo:
+        await message.answer("Пришли изображение как фотографию Telegram.")
+        return
+    await state.update_data(logo=message.photo[-1].file_id)
+    data = await state.get_data()
     await state.set_state(Registration.confirm)
-    await message.answer(team_text(data | {"players": players}) + "\n\nОтправить заявку администрации?",
-                         reply_markup=CONFIRM)
+    await message.answer_photo(data["logo"], caption=team_text(data) + "\n\nОтправить заявку?",
+                               reply_markup=CONFIRM)
 
 
 @dp.message(Registration.confirm)
@@ -190,7 +371,7 @@ async def confirm_step(message: Message, state: FSMContext):
     data = await state.get_data()
     user = message.from_user
     try:
-        team_id = store.save(data["name"], data["players"], user.id, user.username)
+        team_id = store.save(data["name"], data["players"], user.id, user.username, data["logo"])
     except ValueError:
         await state.clear()
         await message.answer("Команда или название уже зарегистрированы. Проверь «Мои команды».",
@@ -199,6 +380,36 @@ async def confirm_step(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("✅ Заявка сохранена и поставлена в очередь для администрации.", reply_markup=MENU)
     log.info("Saved team %s", team_id)
+
+
+@dp.message(Interaction.admin_logo)
+async def admin_logo(message: Message, state: FSMContext):
+    if not is_admin(message.from_user):
+        await state.clear()
+        return
+    if not message.photo:
+        await message.answer("Пришли фото эмблемы.")
+        return
+    data = await state.get_data()
+    store.update_team(data["team_id"], "logo", message.photo[-1].file_id)
+    await state.clear()
+    await message.answer("Эмблема обновлена.", reply_markup=MENU)
+
+
+@dp.message(Interaction.support)
+async def support_message(message: Message, state: FSMContext):
+    if not ADMIN_ID:
+        await message.answer("Поддержка временно недоступна.")
+        return
+    try:
+        await message.bot.send_message(int(ADMIN_ID), f"📞 Поддержка от {message.from_user.id}\n"
+                                       f"Ответить: /reply {message.from_user.id} текст")
+        await message.bot.copy_message(int(ADMIN_ID), message.chat.id, message.message_id)
+    except Exception:
+        log.exception("Ошибка доставки обращения")
+        await message.answer("Не удалось доставить обращение. Попробуй позже.")
+        return
+    await message.answer("Обращение передано администратору. Можешь написать ещё или нажать «Отмена».")
 
 
 @dp.message()
@@ -224,6 +435,8 @@ async def deliver_notifications(bot: Bot):
                     f"/approve {team['id']}\n/reject {team['id']}")
             try:
                 await bot.send_message(int(ADMIN_ID), text)
+                if team.get("logo"):
+                    await bot.send_photo(int(ADMIN_ID), team["logo"])
                 store.mark_sent(team["id"])
             except Exception:
                 log.exception("Не удалось доставить заявку %s", team["id"])
@@ -234,6 +447,7 @@ async def main():
     token = os.getenv("BOT_TOKEN")
     if not token:
         raise RuntimeError("BOT_TOKEN не задан!")
+    store.seed_first_tournament()
     bot = Bot(token=token)
     worker = asyncio.create_task(deliver_notifications(bot))
     try:

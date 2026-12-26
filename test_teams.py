@@ -43,6 +43,26 @@ class TeamTests(unittest.TestCase):
         self.assertIsNone(self.store.review(team_id, "rejected"))
         self.assertEqual(self.store.by_owner(123)["status"], "approved")
 
+    def test_tournament_lifecycle(self):
+        team = self.store.save("Alpha", self.players, 123, None, "telegram-file-id")
+        tournament = self.store.create_tournament("KAN 1")
+        self.assertFalse(self.store.add_entry(tournament, team))
+        self.store.review(team, "approved")
+        self.assertTrue(self.store.add_entry(tournament, team))
+        self.assertFalse(self.store.add_entry(tournament, team))
+        self.assertEqual(self.store.participants(tournament)[0]["logo"], "telegram-file-id")
+        self.store.update_team(team, "name", "Beta")
+        self.store.update_team(team, "points", 12)
+        self.assertEqual(self.store.ranking()[0]["points"], 12)
+        self.store.update_team(team, "status", "archived")
+        self.assertEqual(self.store.participants(tournament), [])
+        self.store.update_team(team, "status", "pending")
+        self.store.review(team, "approved")
+        self.assertTrue(self.store.remove_entry(tournament, team))
+        self.store.set_tournament_active(tournament, False)
+        self.assertFalse(self.store.add_entry(tournament, team))
+        self.assertEqual(self.store.tournaments(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
