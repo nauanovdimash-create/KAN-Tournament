@@ -136,3 +136,5 @@ def register_competition(dp, store, comp, is_admin):
                      "/resolve ID счёт_A счёт_B — решить спор\n/history ID — история турнира\n"
                      "/journal — журнал\n/backup — экспорт базы")
         await message.answer(text)
+
+    return competition_command

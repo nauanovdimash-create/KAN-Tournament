@@ -12,6 +12,7 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 from teams import PostgresTeamStore, TeamStore, parse_player
 from competition import Competition
 from competition_bot import register_competition
+from navigation import register_navigation
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ def keyboard(*rows):
 
 
 MENU = keyboard(["🏆 Турниры"], ["📝 Регистрация"], ["👥 Мои команды"],
-                ["📊 Рейтинг"], ["📞 Поддержка"])
+                ["📊 Рейтинг"], ["📞 Поддержка"], ["🏠 Главное меню"])
 CANCEL = keyboard(["❌ Отмена"])
 CONFIRM = keyboard(["✅ Отправить"], ["❌ Отмена"])
 MENU_ITEMS = {"🏆 Турниры", "📝 Регистрация", "👥 Мои команды",
@@ -79,7 +80,7 @@ def inline(rows):
     ])
 
 
-register_competition(dp, store, competition, is_admin)
+competition_handler = register_competition(dp, store, competition, is_admin)
 
 
 async def show_team(message, team):
@@ -116,7 +117,7 @@ async def manage(message: Message, state: FSMContext):
                 raise ValueError
             tid = store.create_tournament(message.text.split(maxsplit=1)[1])
             competition.log_action(message.from_user.id, f"create tournament={tid}")
-            await message.answer(f"Турнир #{tid} создан. Открой /tournaments.")
+            await message.answer(f"Турнир #{tid} создан.")
             return
         if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 18:
             raise ValueError
@@ -344,7 +345,8 @@ async def admin_commands(message: Message):
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("👑 KAN TOURNAMENT\n\nПлатформа турниров Standoff 2.\nВыбери раздел:", reply_markup=MENU)
+    await message.answer("👑 KAN TOURNAMENT\n\nПлатформа турниров Standoff 2.\nВыбери раздел:",
+                         reply_markup=nav_home(message.from_user))
 
 
 @dp.message(Command("myid"))
@@ -356,6 +358,12 @@ async def my_id(message: Message):
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("Регистрация отменена.", reply_markup=MENU)
+
+
+@dp.message(F.text == "🏠 Главное меню")
+async def home_menu(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("👑 KAN TOURNAMENT", reply_markup=nav_home(message.from_user))
 
 
 @dp.message(F.text.in_(MENU_ITEMS))
@@ -481,14 +489,19 @@ async def support_message(message: Message, state: FSMContext):
         await message.answer("Поддержка временно недоступна.")
         return
     try:
-        await message.bot.send_message(int(ADMIN_ID), f"📞 Поддержка от {message.from_user.id}\n"
-                                       f"Ответить: /reply {message.from_user.id} текст")
+        await message.bot.send_message(int(ADMIN_ID), f"📞 Поддержка от {message.from_user.id}",
+                                       reply_markup=inline([[("✉️ Ответить", f"ui:replyto:{message.from_user.id}")]]))
         await message.bot.copy_message(int(ADMIN_ID), message.chat.id, message.message_id)
     except Exception:
         log.exception("Ошибка доставки обращения")
         await message.answer("Не удалось доставить обращение. Попробуй позже.")
         return
     await message.answer("Обращение передано администратору. Можешь написать ещё или нажать «Отмена».")
+
+
+nav_home = register_navigation(dp, store, competition, is_admin, inline,
+                               {"menu": menu, "manage": manage, "review": admin_commands,
+                                "competition": competition_handler}, MENU_ITEMS)
 
 
 @dp.message()

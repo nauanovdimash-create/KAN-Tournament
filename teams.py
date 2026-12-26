@@ -240,6 +240,14 @@ class TeamStore:
                 "SELECT * FROM teams WHERE status = 'approved' ORDER BY id DESC LIMIT 10 OFFSET ?",
                 ((max(1, page) - 1) * 10,))]
 
+    def teams_by_status(self, status, page=1):
+        if status not in ("approved", "pending", "rejected", "archived"):
+            raise ValueError("Неизвестный статус")
+        with closing(self.connect()) as db:
+            return [self.decode(row) for row in db.execute(
+                "SELECT * FROM teams WHERE status = ? ORDER BY id DESC LIMIT 8 OFFSET ?",
+                (status, (max(1, page) - 1) * 8))]
+
 
 class PostgresConnection:
     def __init__(self, connection):
