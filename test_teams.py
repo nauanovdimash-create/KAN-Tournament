@@ -35,6 +35,14 @@ class TeamTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.save("Beta", [self.players[0]] * 5, 456, None)
 
+    def test_review(self):
+        team_id = self.store.save("Alpha", self.players, 123, None)
+        self.assertEqual(self.store.list_teams(pending_only=True)[0]["id"], team_id)
+        self.assertEqual(self.store.review(team_id, "approved")["status"], "approved")
+        self.assertEqual(self.store.list_teams(pending_only=True), [])
+        self.assertIsNone(self.store.review(team_id, "rejected"))
+        self.assertEqual(self.store.by_owner(123)["status"], "approved")
+
 
 if __name__ == "__main__":
     unittest.main()

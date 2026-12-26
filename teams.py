@@ -29,8 +29,11 @@ class TeamStore:
                 owner_id INTEGER NOT NULL UNIQUE,
                 username TEXT,
                 players TEXT NOT NULL,
-                notified INTEGER NOT NULL DEFAULT 0
+                notified INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending'
             )""")
+            if "status" not in {row["name"] for row in db.execute("PRAGMA table_info(teams)")}:
+                db.execute("ALTER TABLE teams ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -74,6 +77,21 @@ class TeamStore:
         with closing(self.connect()) as db, db:
             db.execute("UPDATE teams SET notified = 1 WHERE id = ?", (team_id,))
 
+    def list_teams(self, page=1, pending_only=False):
+        with closing(self.connect()) as db:
+            where = " WHERE status = 'pending'" if pending_only else ""
+            rows = db.execute("SELECT * FROM teams" + where + " ORDER BY id DESC LIMIT 10 OFFSET ?",
+                              ((page - 1) * 10,)).fetchall()
+            return [self.decode(row) for row in rows]
+
+    def review(self, team_id, status):
+        if status not in ("approved", "rejected"):
+            raise ValueError("Неизвестный статус")
+        with closing(self.connect()) as db, db:
+            row = db.execute("UPDATE teams SET status = ? WHERE id = ? AND status = 'pending' RETURNING *",
+                             (status, team_id)).fetchone()
+            return self.decode(row)
+
 
 class PostgresConnection:
     def __init__(self, connection):
@@ -107,8 +125,10 @@ class PostgresTeamStore(TeamStore):
                 owner_id BIGINT NOT NULL UNIQUE,
                 username TEXT,
                 players TEXT NOT NULL,
-                notified INTEGER NOT NULL DEFAULT 0
+                notified INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending'
             )""")
+            db.execute("ALTER TABLE teams ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending'")
 
     def connect(self):
         import psycopg

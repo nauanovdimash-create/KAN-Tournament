@@ -54,6 +54,59 @@ def team_text(team):
     return "\n".join(lines)
 
 
+STATUS = {"pending": "На рассмотрении", "approved": "Одобрена", "rejected": "Отклонена"}
+
+
+@dp.message(Command("admin", "pending", "teams", "approve", "reject"))
+async def admin_commands(message: Message):
+    if not ADMIN_ID or str(message.from_user.id) != ADMIN_ID:
+        await message.answer("Нет доступа к административным командам.")
+        return
+    parts = message.text.split()
+    command = parts[0].split("@")[0].lower()
+    if command == "/admin":
+        await message.answer(
+            "🔐 Панель администратора\n"
+            "/pending — заявки на рассмотрении\n"
+            "/teams — все команды\n"
+            "/approve ID — одобрить заявку\n"
+            "/reject ID — отклонить заявку\n"
+            "/admin — эта справка\n\n"
+            "Для следующей страницы списка используй /teams 2 или /pending 2."
+        )
+        return
+    if command in ("/pending", "/teams"):
+        try:
+            page = int(parts[1]) if len(parts) == 2 else 1
+            if page < 1 or page > 100000 or len(parts) > 2:
+                raise ValueError
+        except ValueError:
+            await message.answer("Укажи номер страницы, например /teams 2.")
+            return
+        teams = store.list_teams(page, pending_only=command == "/pending")
+        if not teams:
+            await message.answer("На этой странице команд нет.")
+            return
+        await message.answer(f"Страница {page}")
+        for team in teams:
+            await message.answer(f"#{team['id']} · {STATUS.get(team['status'], team['status'])}\n"
+                                 f"{team_text(team)}\nTelegram ID капитана: {team['owner_id']}")
+        return
+    if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 18:
+        await message.answer("Укажи ID заявки, например /approve 1 или /reject 1.")
+        return
+    status = "approved" if command == "/approve" else "rejected"
+    team = store.review(int(parts[1]), status)
+    if not team:
+        await message.answer("Заявка не найдена или уже рассмотрена.")
+        return
+    await message.answer(f"Заявка #{team['id']}: {STATUS[status]}.")
+    try:
+        await message.bot.send_message(team["owner_id"], f"Команда «{team['name']}»: {STATUS[status]}.")
+    except Exception:
+        log.warning("Не удалось уведомить капитана заявки %s", team["id"])
+
+
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
@@ -83,7 +136,7 @@ async def menu(message: Message, state: FSMContext):
         await message.answer("Введи название команды (2–40 символов).", reply_markup=CANCEL)
     elif message.text == "👥 Мои команды":
         team = store.by_owner(message.from_user.id)
-        await message.answer(team_text(team) + "\nСтатус: заявка отправлена на рассмотрение."
+        await message.answer(team_text(team) + f"\nСтатус: {STATUS.get(team['status'], team['status'])}."
                              if team else "У тебя пока нет сохранённой команды.", reply_markup=MENU)
     else:
         answers = {
@@ -158,10 +211,17 @@ async def deliver_notifications(bot: Bot):
         log.warning("ADMIN_ID не задан. Уведомления сохранены в очереди.")
         return
     while True:
-        for team in store.pending():
+        try:
+            pending = store.pending()
+        except Exception:
+            log.exception("Не удалось прочитать очередь уведомлений")
+            await asyncio.sleep(15)
+            continue
+        for team in pending:
             contact = f"@{team['username']}" if team["username"] else "без username"
             text = (f"📥 Новая заявка #{team['id']}\n\n{team_text(team)}\n\n"
-                    f"Капитан в Telegram: {contact}\nTelegram ID: {team['owner_id']}")
+                    f"Капитан в Telegram: {contact}\nTelegram ID: {team['owner_id']}\n\n"
+                    f"/approve {team['id']}\n/reject {team['id']}")
             try:
                 await bot.send_message(int(ADMIN_ID), text)
                 store.mark_sent(team["id"])
