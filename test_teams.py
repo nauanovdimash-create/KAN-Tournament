@@ -1,0 +1,40 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from teams import TeamStore, parse_player
+
+
+class TeamTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "test.sqlite3"
+        self.store = TeamStore(self.path)
+        self.players = [parse_player(f"Player {n}") for n in range(1, 6)]
+
+    def test_parse(self):
+        self.assertEqual(parse_player("Test Name 123"), {"nick": "Test Name", "id": "123"})
+        for value in (None, "", "Name abc", "Name", "Name １２３"):
+            self.assertIsNone(parse_player(value))
+
+    def test_persistence_and_notifications(self):
+        team_id = self.store.save("Alpha", self.players, 123, "captain")
+        reopened = TeamStore(self.path)
+        self.assertEqual(reopened.by_owner(123)["players"], self.players)
+        self.assertEqual(reopened.pending()[0]["id"], team_id)
+        reopened.mark_sent(team_id)
+        self.assertEqual(reopened.pending(), [])
+
+    def test_duplicates(self):
+        self.store.save("Alpha", self.players, 123, None)
+        with self.assertRaises(ValueError):
+            self.store.save("ALPHA", self.players, 456, None)
+        with self.assertRaises(ValueError):
+            self.store.save("Beta", self.players, 123, None)
+        with self.assertRaises(ValueError):
+            self.store.save("Beta", [self.players[0]] * 5, 456, None)
+
+
+if __name__ == "__main__":
+    unittest.main()
