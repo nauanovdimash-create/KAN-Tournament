@@ -1,7 +1,7 @@
 import json
 import random
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from teams import PostgresTeamStore
 
@@ -60,8 +60,10 @@ class Competition:
 
     def apply(self, tournament_id, owner_id, admin_id=0):
         with closing(self.store.connect()) as db, db:
-            tournament = db.execute("SELECT id, team_size FROM tournaments WHERE id = ? AND active = 1", (tournament_id,)).fetchone()
+            tournament = db.execute("SELECT * FROM tournaments WHERE id = ? AND active = 1", (tournament_id,)).fetchone()
             if not tournament:
+                return False
+            if tournament["registration_until"] and utc_now() >= tournament["registration_until"]:
                 return False
             team = self.store.decode(db.execute("SELECT * FROM teams WHERE owner_id = ? AND team_size = ? AND status = 'approved'",
                                                 (owner_id, tournament["team_size"])).fetchone())
@@ -72,9 +74,56 @@ class Competition:
                 ON CONFLICT(tournament_id, team_id) DO NOTHING RETURNING id""",
                 (tournament_id, team["id"])).fetchone()
             if row:
-                self.notice(db, admin_id, f"Заявка на турнир #{tournament_id}, команда #{team['id']}.")
+                if tournament["auto_start"]:
+                    db.execute("INSERT INTO entries (tournament_id, team_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                               (tournament_id, team["id"]))
+                    db.execute("UPDATE applications SET status = 'accepted' WHERE id = ?", (row["id"],))
+                label = "Команда зарегистрирована на турнир" if tournament["auto_start"] else "Заявка на турнир"
+                self.notice(db, admin_id, f"{label} #{tournament_id}, команда #{team['id']}.")
                 self.audit(db, owner_id, f"apply tournament={tournament_id} team={team['id']}")
             return bool(row)
+
+    def registration_open(self, cup):
+        return bool(cup and cup["active"] and not self.started(cup["id"])
+                    and (not cup["registration_until"] or utc_now() < cup["registration_until"]))
+
+    def due_events(self):
+        with closing(self.store.connect()) as db:
+            return [dict(r) for r in db.execute("""SELECT * FROM tournaments WHERE auto_start = 1
+                AND auto_processed = 0 AND active = 1 AND registration_until <= ?""", (utc_now(),))]
+
+    def finish_registration(self, cup, admin_id=0):
+        tid = cup["id"]
+        if not self.started(tid):
+            self.start(tid, admin_id)
+        run = self.history(tid)
+        if run:
+            for match in self.matches(tid):
+                if match["round_no"] == 1 and match["state"] == "waiting" and not match["scheduled"]:
+                    self.schedule(match["id"], cup["starts_at"], admin_id)
+        with closing(self.store.connect()) as db, db:
+            db.execute("UPDATE tournaments SET auto_processed = 1 WHERE id = ?", (tid,))
+            if not run:
+                self.notice(db, admin_id, f"Регистрация турнира #{tid} завершена. Недостаточно команд для сетки.")
+                channel = db.execute("SELECT value FROM settings WHERE key = 'channel_id'").fetchone()
+                if channel:
+                    db.execute("INSERT INTO notices (recipient, body) VALUES (?, ?)",
+                               (int(channel["value"]), f"🏆 {cup['name']}: регистрация завершена. Недостаточно команд для старта."))
+                return
+            lines = [f"🏆 {cup['name']} · регистрация завершена", f"Начало: {cup['starts_at']} (UTC)"]
+            for match in self.matches(tid):
+                if match["round_no"] != 1:
+                    continue
+                a = db.execute("SELECT name FROM teams WHERE id = ?", (match["a"],)).fetchone()
+                b = db.execute("SELECT name FROM teams WHERE id = ?", (match["b"],)).fetchone() if match["b"] else None
+                lines.append(f"Матч #{match['id']}: {a['name']} — {b['name'] if b else 'автопроход'}")
+            channel = db.execute("SELECT value FROM settings WHERE key = 'channel_id'").fetchone()
+            if channel:
+                for i in range(0, len(lines), 20):
+                    db.execute("INSERT INTO notices (recipient, body) VALUES (?, ?)",
+                               (int(channel["value"]), "\n".join(lines[i:i+20])))
+            self.notice(db, admin_id, f"Сетка турнира #{tid} готова.")
+            self.audit(db, admin_id, f"registration closed tournament={tid}")
 
     def applications(self, tournament_id):
         with closing(self.store.connect()) as db:
@@ -182,6 +231,17 @@ class Competition:
         else:
             db.execute("UPDATE runs SET round_no = ? WHERE tournament_id = ?", (number + 1, tid))
             self.make_round(db, tid, number + 1, winners)
+            cup = db.execute("SELECT auto_start FROM tournaments WHERE id = ?", (tid,)).fetchone()
+            if cup and cup["auto_start"]:
+                start = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(timespec="seconds")
+                next_matches = db.execute("""SELECT * FROM matches WHERE tournament_id = ?
+                    AND round_no = ? AND state = 'waiting'""", (tid, number + 1)).fetchall()
+                for match in next_matches:
+                    db.execute("UPDATE matches SET scheduled = ? WHERE id = ?", (start, match["id"]))
+                    for team_id in (match["a"], match["b"]):
+                        owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (team_id,)).fetchone()
+                        if owner:
+                            self.notice(db, owner["owner_id"], f"Матч #{match['id']} начнётся в {start} (UTC).")
 
     @staticmethod
     def valid_score(a, b):

@@ -1,5 +1,7 @@
 import tempfile
 import unittest
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from competition import Competition, parse_time
@@ -72,3 +74,22 @@ class CompetitionTests(unittest.TestCase):
         self.assertFalse(self.comp.start(cup, 42))
         self.comp.set_setting("channel_id", "-100123", 42)
         self.assertEqual(self.comp.setting("channel_id"), "-100123")
+
+    def test_scheduled_event_closes_and_builds_bracket(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        end = (now + timedelta(minutes=10)).isoformat()
+        start = (now + timedelta(minutes=20)).isoformat()
+        tid = self.store.create_event("Duel", 1, "Rules", end, start)
+        for n in (1, 2):
+            team = self.store.save(f"Solo {n}", [{"nick": "P", "id": str(n * 100)}], 2000 + n, None)
+            self.store.review(team, "approved")
+            self.assertTrue(self.comp.apply(tid, 2000 + n, 42))
+        self.assertTrue(all(a["status"] == "accepted" for a in self.comp.applications(tid)))
+        with closing(self.store.connect()) as db, db:
+            db.execute("UPDATE tournaments SET registration_until = ? WHERE id = ?",
+                       ((now - timedelta(minutes=1)).isoformat(), tid))
+        self.assertFalse(self.comp.apply(tid, 1001, 42))
+        cup = self.comp.due_events()[0]
+        self.comp.finish_registration(cup, 42)
+        self.assertEqual(self.comp.due_events(), [])
+        self.assertEqual(self.comp.matches(tid)[0]["scheduled"], start)

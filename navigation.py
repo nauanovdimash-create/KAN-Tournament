@@ -1,5 +1,28 @@
+from datetime import datetime, timedelta, timezone
+from contextvars import ContextVar
+
 from aiogram import F
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+                           ReplyKeyboardMarkup)
+
+reply_actions = {}
+navigation_user = ContextVar("navigation_user", default=None)
+
+
+def reply_keyboard(user, rows):
+    mapping = {label: action for row in rows for label, action in row}
+    reply_actions[user.id] = mapping
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=label) for label, _ in row] for row in rows],
+        resize_keyboard=True, is_persistent=True)
+
+
+def format_label(size):
+    return f"{size}×{size} · " + {1: "Дуэль", 2: "Союзники", 5: "Соревновательный"}[size]
+
+async def has_reply_action(message):
+    return bool(message.from_user and message.text in reply_actions.get(message.from_user.id, {}))
 
 
 class Navigation(StatesGroup):
@@ -44,7 +67,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 [button("📞 Поддержка", "menu:support"), button("🎮 Мои матчи", "mymatches")]]
         if is_admin(user):
             rows.append([button("⚙️ Панель администратора", "admin")])
-        return inline(rows)
+        return reply_keyboard(user, rows)
 
     def back(action="home"):
         return [button("⬅️ Назад", action), button("🏠 Меню", "home")]
@@ -70,7 +93,55 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
             await handlers["manage"](proxy, state)
 
     async def send(message, text, rows):
-        await message.answer(text, reply_markup=inline(rows))
+        user = navigation_user.get() or message.from_user
+        await message.answer(text, reply_markup=reply_keyboard(user, rows))
+
+    def event_times(data):
+        end = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=data["duration"])
+        start = (datetime.fromisoformat(data["start_at"]) if data.get("start_at")
+                 else end + timedelta(minutes=data.get("delay", 0)))
+        if start < end:
+            raise ValueError
+        return end.isoformat(), start.isoformat()
+
+    def local_time(value):
+        return datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M") + " UTC+3"
+
+    async def duration_menu(message):
+        await send(message, "Сколько будет длиться регистрация?", [
+            [button("15 минут", "eventduration:15"), button("1 час", "eventduration:60")],
+            [button("6 часов", "eventduration:360"), button("24 часа", "eventduration:1440")],
+            [button("Свой срок", "eventcustom:duration")], back("admincups")])
+
+    async def delay_menu(message):
+        await send(message, "Когда начать первый раунд после окончания регистрации?", [
+            [button("Сразу", "eventdelay:0"), button("Через 15 мин", "eventdelay:15")],
+            [button("Через 30 мин", "eventdelay:30"), button("Через час", "eventdelay:60")],
+            [button("Указать дату и время", "eventcustom:start")], back("admincups")])
+
+    async def preview_event(message, data):
+        try:
+            end, start = event_times(data)
+        except ValueError:
+            await message.answer("Начало должно быть после окончания регистрации.")
+            return
+        await send(message, f"📣 {data['name']} · {data['size']}×{data['size']}\n"
+                   f"{data.get('description') or ''}\nРегистрация до {local_time(end)}\n"
+                   f"Старт {local_time(start)}\n\nОпубликовать и открыть регистрацию?",
+                   [[button("✅ Опубликовать и открыть", "eventpublish")], back("admincups")])
+
+    async def announce_event(message, tid):
+        cup = store.tournament(tid)
+        channel = comp.setting("channel_id")
+        if not cup or not channel:
+            raise ValueError
+        me = await message.bot.get_me()
+        text = (f"🏆 {cup['name']}\nФормат: {format_label(cup['team_size'])}\n"
+                f"{cup.get('description') or ''}\nРегистрация до {local_time(cup['registration_until'])}\n"
+                f"Начало: {local_time(cup['starts_at'])}")
+        link = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="📝 Зарегистрироваться", url=f"https://t.me/{me.username}?start=cup_{tid}")]])
+        await message.bot.send_message(int(channel), text, reply_markup=link)
 
     def page_rows(items, page, prefix, label, size=8):
         rows = [[button(label(item), f"{prefix}:{item['id']}")] for item in items]
@@ -93,6 +164,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
 
     @dp.message(F.text == "⚙️ Панель администратора")
     async def admin_menu(message, state):
+        navigation_user.set(message.from_user)
         await state.clear()
         if is_admin(message.from_user):
             await show_admin(message)
@@ -102,6 +174,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
     @dp.callback_query(F.data.startswith("ui:"))
     async def navigate(query, state):
         user, message = query.from_user, query.message
+        navigation_user.set(user)
         if not message:
             await query.answer()
             return
@@ -110,11 +183,66 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
         admin_actions = {"admin", "admincups", "adminteams", "status", "team", "pointslist",
                          "atcup", "atapps", "app", "atadd", "atremove", "atmatch", "atmatchdetail", "atconfirm",
                          "teamedit", "wizardadmin", "adminrun", "replyto", "days", "hours", "minutes",
-                         "channel", "connectchannel", "postchannel", "publish", "cupsize", "regsize"}
+                         "channel", "connectchannel", "postchannel", "publish", "cupsize", "regsize",
+                         "eventduration", "eventcustom", "eventdelay", "eventpublish", "eventskip", "eventretry",
+                         "eventnew", "eventformat"}
         if action in admin_actions and not is_admin(user):
             await query.answer("Нет доступа.", show_alert=True)
             return
         await query.answer()
+        if action in ("eventduration", "eventcustom", "eventdelay", "eventpublish", "eventskip"):
+            data = await state.get_data()
+            if not data.get("name") or not data.get("size"):
+                await message.answer("Черновик устарел. Создай турнир заново.")
+                return
+            if action == "eventskip":
+                await state.update_data(description="")
+                await duration_menu(message)
+            elif action == "eventduration":
+                duration = int(args[0])
+                if not 1 <= duration <= 43200:
+                    return
+                await state.update_data(duration=duration)
+                await delay_menu(message)
+            elif action == "eventcustom":
+                mode = args[0]
+                await state.set_state(Navigation.input)
+                await state.update_data(mode="event_" + mode)
+                await message.answer("Введи длительность регистрации в минутах." if mode == "duration"
+                                     else "Введи дату старта по UTC+3, например 2027-01-15 18:00.")
+            elif action == "eventdelay":
+                if not data.get("duration"):
+                    return
+                await state.update_data(delay=int(args[0]), start_at=None)
+                await preview_event(message, await state.get_data())
+            elif action == "eventpublish":
+                if not comp.setting("channel_id"):
+                    await send(message, "Сначала подключи канал.", [[button("📣 Канал", "channel")], back("admin")])
+                    return
+                try:
+                    end, start = event_times(data)
+                except (ValueError, KeyError):
+                    await message.answer("Проверь время старта.")
+                    return
+                tid = store.create_event(data["name"], data["size"], data.get("description", ""), end, start)
+                comp.log_action(user.id, f"create event={tid}")
+                await state.clear()
+                try:
+                    await announce_event(message, tid)
+                except Exception:
+                    await send(message, f"Турнир #{tid} создан, но анонс не отправлен. Проверь канал.",
+                               [[button("Повторить анонс", f"eventretry:{tid}")], back(f"atcup:{tid}")])
+                    return
+                await send(message, "✅ Анонс опубликован. Регистрация открыта.", [back(f"atcup:{tid}")])
+            return
+        if action == "eventretry":
+            tid = int(args[0])
+            try:
+                await announce_event(message, tid)
+                await send(message, "Анонс опубликован.", [back(f"atcup:{tid}")])
+            except Exception:
+                await message.answer("Не удалось отправить анонс. Проверь канал.")
+            return
         if action == "publish":
             data = await state.get_data()
             if not data.get("post_id") or not data.get("channel_id"):
@@ -128,7 +256,8 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
             await state.clear()
             await send(message, "✅ Опубликовано в канале.", [back("admin")])
             return
-        await state.clear()
+        if action != "cupsize":
+            await state.clear()
         try:
             if action == "home":
                 await message.answer("👑 KAN TOURNAMENT", reply_markup=home(user))
@@ -160,9 +289,23 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 size = int(args[0])
                 if size not in (1, 2, 5):
                     return
+                draft = await state.get_data()
+                if draft.get("name"):
+                    await state.update_data(size=size, mode="eventdesc")
+                    await send(message, "Опиши турнир, правила и призы. Можно пропустить.",
+                               [[button("Пропустить описание", "eventskip")], back("admincups")])
+                    return
                 await state.set_state(Navigation.input)
                 await state.update_data(command="tcreate", mode="cupname", size=size)
                 await send(message, f"Введи название турнира {size}×{size}.", [back("admincups")])
+            elif action == "eventnew":
+                if not comp.setting("channel_id"):
+                    await send(message, "Сначала подключи канал для анонса.",
+                               [[button("📣 Канал", "channel")], back("admincups")])
+                    return
+                await state.set_state(Navigation.input)
+                await state.update_data(command="tcreate", mode="cupname")
+                await send(message, "Введи название турнира.", [back("admincups")])
             elif action == "myteam":
                 teams = store.by_owner_all(user.id)
                 rows = [[button(f"{t['name']} · {t['team_size']}×{t['team_size']}", f"mydetail:{t['id']}")] for t in teams]
@@ -198,7 +341,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 page = int(args[0])
                 cups = store.tournaments()
                 subset = cups[page*8:page*8+8]
-                rows = [[button(f"{t['name']} · {t['team_size']}×{t['team_size']}", f"cup:{t['id']}")] for t in subset]
+                rows = [[button(f"{t['name']} · {format_label(t['team_size'])}", f"cup:{t['id']}")] for t in subset]
                 if page:
                     rows.append([button("◀️", f"cups:{page-1}")])
                 if len(cups) > (page+1)*8:
@@ -212,10 +355,22 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                     await message.answer("Турнир недоступен.")
                     return
                 rows = [[button("📋 Сетка и расписание", f"run:bracket {tid}")]]
-                if not comp.started(tid):
-                    rows.append([button("📝 Подать заявку", f"run:join {tid}")])
+                if comp.registration_open(cup):
+                    team = store.by_owner(user.id, cup["team_size"])
+                    if not team:
+                        rows.append([button("📝 Зарегистрировать команду", f"regsize:{cup['team_size']}")])
+                    elif team["status"] == "approved":
+                        rows.append([button("📝 Подать заявку", f"run:join {tid}")])
+                    else:
+                        rows.append([button("👥 Статус команды", f"mydetail:{team['id']}")])
                 rows.append(back("cups:0"))
-                await send(message, "🏆 " + cup["name"], rows)
+                details = f"🏆 {cup['name']} · {format_label(cup['team_size'])}"
+                if cup.get("description"):
+                    details += "\n" + cup["description"]
+                if cup.get("registration_until"):
+                    details += "\nРегистрация до " + local_time(cup["registration_until"])
+                    details += "\nСтарт " + local_time(cup["starts_at"])
+                await send(message, details, rows)
             elif action == "mymatches":
                 matches = comp.my_matches(user.id)
                 rows = [[button(f"Матч #{m['id']} · {m['state']}", f"match:{m['id']}:{m['tournament_id']}")]
@@ -311,13 +466,17 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 if len(cups) > (page+1)*8:
                     nav.append(button("▶️", f"admincups:{page+1}"))
                 await send(message, "🏆 Турниры", rows + ([nav] if nav else [])
-                           + [[button("➕ Создать турнир", "cupformat")], back("admin")])
+                           + [[button("➕ Создать турнир", "eventnew")], back("admin")])
+            elif action == "eventformat":
+                await send(message, "Выбери формат турнира.",
+                           [[button("1×1 · Дуэль", "cupsize:1"), button("2×2 · Союзники", "cupsize:2")],
+                            [button("5×5 · Соревновательный", "cupsize:5")], back("admincups")])
             elif action == "cupformat":
                 if not is_admin(user):
                     return
                 await send(message, "Выбери формат турнира.",
-                           [[button("1×1", "cupsize:1"), button("2×2 · Союзники", "cupsize:2"),
-                             button("5×5", "cupsize:5")], back("admincups")])
+                           [[button("1×1 · Дуэль", "cupsize:1"), button("2×2 · Союзники", "cupsize:2")],
+                            [button("5×5 · Соревновательный", "cupsize:5")], back("admincups")])
             elif action == "atcup":
                 tid = int(args[0])
                 cup = store.tournament(tid)
@@ -333,7 +492,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                              else button("🔓 Открыть", f"adminrun:topen {tid}")])
                 if not comp.started(tid):
                     rows.append([button("🚀 Создать сетку", f"atconfirm:{tid}")])
-                await send(message, f"{cup['name']} · {cup['team_size']}×{cup['team_size']}", rows + [back("admincups")])
+                await send(message, f"{cup['name']} · {format_label(cup['team_size'])}", rows + [back("admincups")])
             elif action == "atconfirm":
                 tid = int(args[0])
                 await send(message, "Создать сетку? После этого состав участников фиксируется.",
@@ -448,9 +607,10 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
 
     @dp.message(Navigation.input)
     async def input_value(message, state):
+        navigation_user.set(message.from_user)
         data = await state.get_data()
         command, mode = data["command"], data["mode"]
-        if (mode in admin_commands or mode in ("channel", "cupname")) and not is_admin(message.from_user):
+        if (mode in admin_commands or mode in ("channel", "cupname", "eventdesc", "event_duration", "event_start")) and not is_admin(message.from_user):
             await state.clear()
             return
         value = (message.text or "").strip()
@@ -461,10 +621,43 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
             if not 2 <= len(value) <= 80 or "\n" in value:
                 await message.answer("Название должно содержать от 2 до 80 символов.")
                 return
-            tid = store.create_tournament(value, data["size"])
-            comp.log_action(message.from_user.id, f"create tournament={tid} format={data['size']}")
-            await state.clear()
-            await send(message, f"Турнир #{tid} создан.", [[button("🏆 Открыть", f"atcup:{tid}")], back("admincups")])
+            await state.update_data(name=value)
+            if not data.get("size"):
+                await state.update_data(mode="eventformat")
+                await send(message, "Выбери формат турнира.",
+                           [[button("1×1 · Дуэль", "cupsize:1"), button("2×2 · Союзники", "cupsize:2")],
+                            [button("5×5 · Соревновательный", "cupsize:5")], back("admincups")])
+            else:
+                await state.update_data(mode="eventdesc")
+                await send(message, "Опиши турнир, правила и призы. Можно пропустить.",
+                           [[button("Пропустить описание", "eventskip")], back("admincups")])
+            return
+        if mode == "eventdesc":
+            if len(value) > 1000:
+                await message.answer("Описание должно быть до 1000 символов.")
+                return
+            await state.update_data(description=value)
+            await duration_menu(message)
+            return
+        if mode == "event_duration":
+            if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= 43200:
+                await message.answer("Введи число минут от 1 до 43200.")
+                return
+            await state.update_data(duration=int(value))
+            await delay_menu(message)
+            return
+        if mode == "event_start":
+            try:
+                start = datetime.strptime(value, "%Y-%m-%d %H:%M").replace(
+                    tzinfo=timezone(timedelta(hours=3))).astimezone(timezone.utc).isoformat()
+                draft = await state.get_data()
+                draft["start_at"] = start
+                event_times(draft)
+            except ValueError:
+                await message.answer("Укажи дату YYYY-MM-DD HH:MM по UTC+3 после окончания регистрации.")
+                return
+            await state.update_data(start_at=start)
+            await preview_event(message, await state.get_data())
             return
         if mode == "channel":
             try:
@@ -515,4 +708,20 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
         await message.copy_to(message.chat.id, reply_markup=inline([
             [button("📣 Опубликовать", "publish"), button("❌ Отмена", "channel")]]))
 
-    return home
+    return home, navigate
+
+
+async def route_reply(message, state, navigate):
+    action = reply_actions.get(message.from_user.id, {}).get(message.text)
+    if not action:
+        return
+
+    class ReplyQuery:
+        async def answer(self, *args, **kwargs):
+            pass
+
+    query = ReplyQuery()
+    query.data = action
+    query.from_user = message.from_user
+    query.message = message
+    await navigate(query, state)
