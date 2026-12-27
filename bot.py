@@ -167,6 +167,8 @@ async def manage(message: Message, state: FSMContext):
                     raise ValueError
                 players = team["players"]
                 index = int(fields[0]) - 1
+                if index >= len(players):
+                    raise ValueError
                 if any(p["id"] == player["id"] for i, p in enumerate(players) if i != index):
                     raise ValueError
                 players[index] = player
@@ -370,17 +372,15 @@ async def home_menu(message: Message, state: FSMContext):
 async def menu(message: Message, state: FSMContext):
     await state.clear()
     if message.text == "📝 Регистрация":
-        existing = store.by_owner(message.from_user.id)
-        if existing:
-            await message.answer("Команда уже сохранена. Посмотри её в «Мои команды».", reply_markup=MENU)
-            return
-        await state.set_state(Registration.name)
-        await message.answer("Введи название команды (2–40 символов).", reply_markup=CANCEL)
+        await message.answer("Выбери размер команды.", reply_markup=inline([
+            [("1×1", "ui:regsize:1"), ("2×2 · Союзники", "ui:regsize:2"), ("5×5", "ui:regsize:5")],
+            [("🏠 Меню", "ui:home")]]))
     elif message.text == "👥 Мои команды":
-        team = store.by_owner(message.from_user.id)
-        if team:
-            await show_team(message, team)
-            await message.answer(f"Статус: {STATUS.get(team['status'], team['status'])}.", reply_markup=MENU)
+        teams = store.by_owner_all(message.from_user.id)
+        if teams:
+            for team in teams:
+                await show_team(message, team)
+                await message.answer(f"{team['team_size']}×{team['team_size']} · {STATUS.get(team['status'], team['status'])}.", reply_markup=MENU)
         else:
             await message.answer("У тебя пока нет сохранённой команды.", reply_markup=MENU)
     elif message.text == "🏆 Турниры":
@@ -404,13 +404,26 @@ async def menu(message: Message, state: FSMContext):
         await message.answer(answers[message.text], reply_markup=MENU)
 
 
+async def start_registration(message, user, state, size):
+    if size not in (1, 2, 5):
+        return
+    if store.by_owner(user.id, size):
+        await message.answer("Команда этого формата уже сохранена. Посмотри её в разделе «Моя команда».")
+        return
+    await state.clear()
+    await state.update_data(size=size)
+    await state.set_state(Registration.name)
+    await message.answer(f"Регистрация {size}×{size}. Введи название команды (2–40 символов).", reply_markup=CANCEL)
+
+
 @dp.message(Registration.name)
 async def name_step(message: Message, state: FSMContext):
     name = (message.text or "").strip()
     if not 2 <= len(name) <= 40 or "\n" in name:
         await message.answer("Введи название текстом, от 2 до 40 символов.")
         return
-    if store.name_exists(name):
+    data = await state.get_data()
+    if store.name_exists(name, data.get("size", 5)):
         await message.answer("Такое название уже занято. Введи другое.")
         return
     await state.update_data(name=name, players=[])
@@ -431,8 +444,9 @@ async def player_step(message: Message, state: FSMContext):
         return
     players.append(player)
     await state.update_data(players=players)
-    if len(players) < 5:
-        await message.answer(f"Игрок {len(players)}/5 добавлен. Введи ник и ID игрока {len(players) + 1}.")
+    size = data.get("size", 5)
+    if len(players) < size:
+        await message.answer(f"Игрок {len(players)}/{size} добавлен. Введи ник и ID игрока {len(players) + 1}.")
         return
     await state.set_state(Registration.logo)
     await message.answer("Пришли фото эмблемы или логотипа команды как фотографию.")
@@ -501,7 +515,7 @@ async def support_message(message: Message, state: FSMContext):
 
 nav_home = register_navigation(dp, store, competition, is_admin, inline,
                                {"menu": menu, "manage": manage, "review": admin_commands,
-                                "competition": competition_handler}, MENU_ITEMS)
+                                "competition": competition_handler, "register": start_registration}, MENU_ITEMS)
 
 
 @dp.message()
@@ -523,10 +537,12 @@ async def deliver_notifications(bot: Bot):
         for team in pending:
             contact = f"@{team['username']}" if team["username"] else "без username"
             text = (f"📥 Новая заявка #{team['id']}\n\n{team_text(team)}\n\n"
-                    f"Капитан в Telegram: {contact}\nTelegram ID: {team['owner_id']}\n\n"
-                    f"/approve {team['id']}\n/reject {team['id']}")
+                    f"Капитан в Telegram: {contact}\nTelegram ID: {team['owner_id']}")
             try:
-                await bot.send_message(int(ADMIN_ID), text)
+                await bot.send_message(int(ADMIN_ID), text, reply_markup=inline([
+                    [("✅ Одобрить", f"ui:adminrun:approve {team['id']}"),
+                     ("❌ Отклонить", f"ui:adminrun:reject {team['id']}")],
+                    [("👥 Команда", f"ui:team:{team['id']}")]]))
                 if team.get("logo"):
                     await bot.send_photo(int(ADMIN_ID), team["logo"])
                 store.mark_sent(team["id"])
@@ -541,7 +557,16 @@ async def deliver_tournament_notices(bot: Bot):
             competition.reminders()
             for notice in competition.notices():
                 try:
-                    await bot.send_message(notice["recipient"], notice["body"])
+                    markup = None
+                    if str(notice["recipient"]) == ADMIN_ID:
+                        import re
+                        app = re.search(r"Заявка на турнир #(\d+)", notice["body"])
+                        dispute = re.search(r"Спор по матчу #(\d+)", notice["body"])
+                        if app:
+                            markup = inline([[("📥 Заявки", f"ui:atapps:{app.group(1)}")]])
+                        elif dispute:
+                            markup = inline([[("⚖️ Решить спор", f"ui:scores:resolve:{dispute.group(1)}")]])
+                    await bot.send_message(notice["recipient"], notice["body"], reply_markup=markup)
                     competition.sent(notice["id"])
                 except Exception:
                     log.warning("Не удалось доставить уведомление %s", notice["id"])

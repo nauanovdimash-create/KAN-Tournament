@@ -30,8 +30,20 @@ class Competition:
                 "CREATE TABLE IF NOT EXISTS reports (match_id BIGINT NOT NULL, team_id BIGINT NOT NULL, score_a INTEGER NOT NULL, score_b INTEGER NOT NULL, PRIMARY KEY(match_id, team_id))",
                 f"CREATE TABLE IF NOT EXISTS notices (id {identity}, recipient BIGINT NOT NULL, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0)",
                 f"CREATE TABLE IF NOT EXISTS audit (id {identity}, actor BIGINT NOT NULL, action TEXT NOT NULL, created TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             ):
                 db.execute(sql)
+
+    def setting(self, key):
+        with closing(self.store.connect()) as db:
+            row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else None
+
+    def set_setting(self, key, value, actor):
+        with closing(self.store.connect()) as db, db:
+            db.execute("""INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, value))
+            self.audit(db, actor, f"setting {key} updated")
 
     @staticmethod
     def audit(db, actor, action):
@@ -48,16 +60,19 @@ class Competition:
 
     def apply(self, tournament_id, owner_id, admin_id=0):
         with closing(self.store.connect()) as db, db:
-            team = db.execute("SELECT id FROM teams WHERE owner_id = ? AND status = 'approved'", (owner_id,)).fetchone()
-            tournament = db.execute("SELECT id FROM tournaments WHERE id = ? AND active = 1", (tournament_id,)).fetchone()
+            tournament = db.execute("SELECT id, team_size FROM tournaments WHERE id = ? AND active = 1", (tournament_id,)).fetchone()
+            if not tournament:
+                return False
+            team = self.store.decode(db.execute("SELECT * FROM teams WHERE owner_id = ? AND team_size = ? AND status = 'approved'",
+                                                (owner_id, tournament["team_size"])).fetchone())
             run = db.execute("SELECT 1 FROM runs WHERE tournament_id = ?", (tournament_id,)).fetchone()
-            if not team or not tournament or run:
+            if not team or not tournament or run or len(team["players"]) != tournament["team_size"]:
                 return False
             row = db.execute("""INSERT INTO applications (tournament_id, team_id) VALUES (?, ?)
                 ON CONFLICT(tournament_id, team_id) DO NOTHING RETURNING id""",
                 (tournament_id, team["id"])).fetchone()
             if row:
-                self.notice(db, admin_id, f"Заявка на турнир #{tournament_id}, команда #{team['id']}. /applications {tournament_id}")
+                self.notice(db, admin_id, f"Заявка на турнир #{tournament_id}, команда #{team['id']}.")
                 self.audit(db, owner_id, f"apply tournament={tournament_id} team={team['id']}")
             return bool(row)
 
@@ -102,6 +117,10 @@ class Competition:
             tid, team = app["tournament_id"], app["team_id"]
             if db.execute("SELECT 1 FROM runs WHERE tournament_id = ?", (tid,)).fetchone():
                 return False
+            cup = db.execute("SELECT team_size FROM tournaments WHERE id = ?", (tid,)).fetchone()
+            team_row = self.store.decode(db.execute("SELECT * FROM teams WHERE id = ?", (team,)).fetchone())
+            if not cup or not team_row or len(team_row["players"]) != cup["team_size"]:
+                return False
             row = db.execute("""INSERT INTO entries (tournament_id, team_id)
                 SELECT tournaments.id, teams.id FROM tournaments CROSS JOIN teams
                 WHERE tournaments.id = ? AND teams.id = ? AND tournaments.active = 1 AND teams.status = 'approved'
@@ -120,8 +139,10 @@ class Competition:
                 return False
             if db.execute("SELECT 1 FROM runs WHERE tournament_id = ?", (tid,)).fetchone():
                 return False
-            teams = [r["team_id"] for r in db.execute("""SELECT entries.team_id FROM entries
-                JOIN teams ON teams.id = entries.team_id WHERE tournament_id = ? AND teams.status = 'approved'""", (tid,))]
+            cup = db.execute("SELECT team_size FROM tournaments WHERE id = ?", (tid,)).fetchone()
+            rows = db.execute("""SELECT teams.* FROM entries
+                JOIN teams ON teams.id = entries.team_id WHERE tournament_id = ? AND teams.status = 'approved'""", (tid,)).fetchall()
+            teams = [r["id"] for r in map(self.store.decode, rows) if len(r["players"]) == cup["team_size"]]
             if len(teams) < 2:
                 return False
             random.shuffle(teams)
@@ -182,7 +203,8 @@ class Competition:
             return "invalid"
         with closing(self.store.connect()) as db, db:
             match = db.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
-            team = db.execute("SELECT id FROM teams WHERE owner_id = ? AND status = 'approved'", (owner_id,)).fetchone()
+            team = db.execute("""SELECT id FROM teams WHERE owner_id = ? AND status = 'approved'
+                AND (id = ? OR id = ?)""", (owner_id, match["a"] if match else 0, match["b"] if match else 0)).fetchone()
             if not match or not team or team["id"] not in (match["a"], match["b"]) or match["state"] != "waiting":
                 return "unavailable"
             db.execute("""INSERT INTO reports (match_id, team_id, score_a, score_b) VALUES (?, ?, ?, ?)
@@ -270,6 +292,6 @@ class Competition:
             return [dict(r) for r in db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100")]
 
     def export(self):
-        tables = ("teams", "tournaments", "entries", "applications", "runs", "matches", "reports", "notices", "audit")
+        tables = ("teams", "tournaments", "entries", "applications", "runs", "matches", "reports", "notices", "audit", "settings")
         with closing(self.store.connect()) as db:
             return {table: [dict(r) for r in db.execute(f"SELECT * FROM {table}")] for table in tables}

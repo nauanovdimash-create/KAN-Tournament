@@ -4,6 +4,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 class Navigation(StatesGroup):
     input = State()
+    channel_post = State()
 
 
 class ActionMessage:
@@ -29,7 +30,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
         "topen", "tclose", "tadd", "tremove", "applications", "accept", "decline",
         "startcup", "schedule", "resolve", "journal", "backup", "reply", "approve", "reject",
     }
-    competition_commands = {"join", "bracket", "history", "score", "roster", "mymatches",
+    competition_commands = {"join", "bracket", "history", "score", "roster", "rosterteam", "mymatches",
                             "applications", "accept", "decline", "startcup", "schedule",
                             "resolve", "journal", "backup"}
     review_commands = {"approve", "reject"}
@@ -38,9 +39,9 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
         return (label, "ui:" + action)
 
     def home(user):
-        rows = [[button("🏆 Турниры", "cups:0")], [button("📝 Регистрация команды", "menu:reg")],
-                [button("👥 Моя команда", "myteam")], [button("📊 Рейтинг", "menu:rank")],
-                [button("📞 Поддержка", "menu:support")]]
+        rows = [[button("🏆 Турниры", "cups:0"), button("📝 Регистрация", "menu:reg")],
+                [button("👥 Моя команда", "myteam"), button("📊 Рейтинг", "menu:rank")],
+                [button("📞 Поддержка", "menu:support"), button("🎮 Мои матчи", "mymatches")]]
         if is_admin(user):
             rows.append([button("⚙️ Панель администратора", "admin")])
         return inline(rows)
@@ -84,9 +85,8 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
 
     async def show_admin(message):
         await send(message, "⚙️ Панель администратора", [
-            [button("🏆 Управление турнирами", "admincups")],
-            [button("👥 Команды и заявки", "adminteams")],
-            [button("📊 Очки команд", "pointslist:0")],
+            [button("🏆 Турниры", "admincups"), button("👥 Команды", "adminteams")],
+            [button("📊 Очки команд", "pointslist:0"), button("📣 Канал", "channel")],
             [button("📋 Журнал", "adminrun:journal"), button("💾 Копия базы", "adminrun:backup")],
             back(),
         ])
@@ -109,11 +109,25 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
         action, args = parts[0], parts[1:]
         admin_actions = {"admin", "admincups", "adminteams", "status", "team", "pointslist",
                          "atcup", "atapps", "app", "atadd", "atremove", "atmatch", "atmatchdetail", "atconfirm",
-                         "teamedit", "wizardadmin", "adminrun", "replyto", "days", "hours", "minutes"}
+                         "teamedit", "wizardadmin", "adminrun", "replyto", "days", "hours", "minutes",
+                         "channel", "connectchannel", "postchannel", "publish", "cupsize", "regsize"}
         if action in admin_actions and not is_admin(user):
             await query.answer("Нет доступа.", show_alert=True)
             return
         await query.answer()
+        if action == "publish":
+            data = await state.get_data()
+            if not data.get("post_id") or not data.get("channel_id"):
+                await message.answer("Черновик устарел. Создай публикацию заново.")
+                return
+            try:
+                await message.bot.copy_message(int(data["channel_id"]), user.id, data["post_id"])
+            except Exception:
+                await message.answer("Не удалось опубликовать. Проверь права бота в канале.")
+                return
+            await state.clear()
+            await send(message, "✅ Опубликовано в канале.", [back("admin")])
+            return
         await state.clear()
         try:
             if action == "home":
@@ -124,15 +138,48 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 items = {"reg": "📝 Регистрация", "team": "👥 Мои команды",
                          "rank": "📊 Рейтинг", "support": "📞 Поддержка"}
                 await execute(message, user, items[args[0]], state)
+            elif action == "regsize":
+                await handlers["register"](message, user, state, int(args[0]))
+            elif action == "channel":
+                channel = comp.setting("channel_id")
+                await send(message, "📣 Канал" + (f" · {channel}" if channel else " · не подключён"),
+                           [[button("🔗 Подключить канал", "connectchannel")],
+                            [button("✉️ Новая публикация", "postchannel")], back("admin")])
+            elif action == "connectchannel":
+                await state.set_state(Navigation.input)
+                await state.update_data(command="channel", mode="channel")
+                await send(message, "Введи @username канала или его числовой ID. Бот должен быть администратором с правом публикации.",
+                           [back("channel")])
+            elif action == "postchannel":
+                if not comp.setting("channel_id"):
+                    await send(message, "Сначала подключи канал.", [[button("🔗 Подключить", "connectchannel")], back("channel")])
+                    return
+                await state.set_state(Navigation.channel_post)
+                await send(message, "Пришли текст, фото, видео, файл или голосовое сообщение для публикации.", [back("channel")])
+            elif action == "cupsize":
+                size = int(args[0])
+                if size not in (1, 2, 5):
+                    return
+                await state.set_state(Navigation.input)
+                await state.update_data(command="tcreate", mode="cupname", size=size)
+                await send(message, f"Введи название турнира {size}×{size}.", [back("admincups")])
             elif action == "myteam":
-                team = store.by_owner(user.id)
+                teams = store.by_owner_all(user.id)
+                rows = [[button(f"{t['name']} · {t['team_size']}×{t['team_size']}", f"mydetail:{t['id']}")] for t in teams]
+                rows.append([button("➕ Регистрация", "menu:reg")])
+                await send(message, "👥 Мои команды" if teams else "У тебя пока нет команды.", rows + [back()])
+            elif action == "mydetail":
+                team = store.get_team(int(args[0]))
+                if not team or team["owner_id"] != user.id:
+                    await message.answer("Команда недоступна.")
+                    return
                 if not team:
                     await send(message, "У тебя пока нет команды.", [[button("📝 Регистрация", "menu:reg")], back()])
                     return
                 rows = []
                 if not comp.roster_locked(team["id"]):
-                    rows.append([button("✏️ Изменить состав", "myedit")])
-                rows.append(back())
+                    rows.append([button("✏️ Изменить состав", f"myedit:{team['id']}")])
+                rows.append(back("myteam"))
                 text = f"{team['name']} · {team['status']}\n" + "\n".join(
                     f"{i+1}. {p['nick']} — {p['id']}" for i, p in enumerate(team["players"]))
                 if team.get("logo"):
@@ -140,18 +187,18 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 else:
                     await send(message, text, rows)
             elif action == "myedit":
-                team = store.by_owner(user.id)
-                if not team or comp.roster_locked(team["id"]):
+                team = store.get_team(int(args[0]))
+                if not team or team["owner_id"] != user.id or comp.roster_locked(team["id"]):
                     await message.answer("Состав сейчас недоступен.")
                     return
-                rows = [[button(f"{i+1}. {p['nick']}", f"wizard:roster {i+1}")]
+                rows = [[button(f"{i+1}. {p['nick']}", f"wizard:rosterteam {team['id']} {i+1}")]
                         for i, p in enumerate(team["players"])]
-                await send(message, "Выбери игрока.", rows + [back("myteam")])
+                await send(message, "Выбери игрока.", rows + [back(f"mydetail:{team['id']}")])
             elif action == "cups":
                 page = int(args[0])
                 cups = store.tournaments()
                 subset = cups[page*8:page*8+8]
-                rows = [[button(t["name"], f"cup:{t['id']}")] for t in subset]
+                rows = [[button(f"{t['name']} · {t['team_size']}×{t['team_size']}", f"cup:{t['id']}")] for t in subset]
                 if page:
                     rows.append([button("◀️", f"cups:{page-1}")])
                 if len(cups) > (page+1)*8:
@@ -201,6 +248,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                     "score": "Введи счёт двух команд в порядке сетки, например 10 7.",
                     "resolve": "Введи итоговый счёт двух команд, например 10 7.",
                     "roster": "Введи новый ник и игровой ID через пробел.",
+                    "rosterteam": "Введи новый ник и игровой ID через пробел.",
                     "reply": "Введи ответ пользователю.",
                 }
                 if cmd not in prompts:
@@ -263,7 +311,13 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 if len(cups) > (page+1)*8:
                     nav.append(button("▶️", f"admincups:{page+1}"))
                 await send(message, "🏆 Турниры", rows + ([nav] if nav else [])
-                           + [[button("➕ Создать турнир", "wizardadmin:tcreate")], back("admin")])
+                           + [[button("➕ Создать турнир", "cupformat")], back("admin")])
+            elif action == "cupformat":
+                if not is_admin(user):
+                    return
+                await send(message, "Выбери формат турнира.",
+                           [[button("1×1", "cupsize:1"), button("2×2 · Союзники", "cupsize:2"),
+                             button("5×5", "cupsize:5")], back("admincups")])
             elif action == "atcup":
                 tid = int(args[0])
                 cup = store.tournament(tid)
@@ -279,7 +333,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                              else button("🔓 Открыть", f"adminrun:topen {tid}")])
                 if not comp.started(tid):
                     rows.append([button("🚀 Создать сетку", f"atconfirm:{tid}")])
-                await send(message, cup["name"], rows + [back("admincups")])
+                await send(message, f"{cup['name']} · {cup['team_size']}×{cup['team_size']}", rows + [back("admincups")])
             elif action == "atconfirm":
                 tid = int(args[0])
                 await send(message, "Создать сетку? После этого состав участников фиксируется.",
@@ -305,7 +359,10 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 tid = int(args[0])
                 if action == "atadd":
                     page = int(args[1])
-                    teams = store.approved_teams(page + 1)
+                    cup = store.tournament(tid)
+                    if not cup:
+                        return
+                    teams = store.approved_for_size(cup["team_size"], page + 1)
                     rows = [[button(t["name"], f"adminrun:tadd {tid} {t['id']}")] for t in teams]
                     if page:
                         rows.append([button("◀️", f"atadd:{tid}:{page-1}")])
@@ -393,12 +450,41 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
     async def input_value(message, state):
         data = await state.get_data()
         command, mode = data["command"], data["mode"]
-        if mode in admin_commands and not is_admin(message.from_user):
+        if (mode in admin_commands or mode in ("channel", "cupname")) and not is_admin(message.from_user):
             await state.clear()
             return
         value = (message.text or "").strip()
         if not value:
             await message.answer("Введи текст.")
+            return
+        if mode == "cupname":
+            if not 2 <= len(value) <= 80 or "\n" in value:
+                await message.answer("Название должно содержать от 2 до 80 символов.")
+                return
+            tid = store.create_tournament(value, data["size"])
+            comp.log_action(message.from_user.id, f"create tournament={tid} format={data['size']}")
+            await state.clear()
+            await send(message, f"Турнир #{tid} создан.", [[button("🏆 Открыть", f"atcup:{tid}")], back("admincups")])
+            return
+        if mode == "channel":
+            try:
+                target = int(value) if value.lstrip("-").isdigit() else value
+                if not isinstance(target, int) and not target.startswith("@"):
+                    raise ValueError
+                chat = await message.bot.get_chat(target)
+                if chat.type != "channel":
+                    raise ValueError
+                member = await message.bot.get_chat_member(chat.id, message.bot.id)
+                if member.status != "creator" and not (
+                    member.status == "administrator" and member.can_post_messages
+                ):
+                    raise ValueError
+            except Exception:
+                await message.answer("Канал недоступен. Проверь адрес и право бота публиковать сообщения.")
+                return
+            comp.set_setting("channel_id", str(chat.id), message.from_user.id)
+            await state.clear()
+            await send(message, f"Канал «{chat.title}» подключён.", [back("channel")])
             return
         if mode == "schedule":
             from datetime import datetime, timedelta, timezone
@@ -410,5 +496,23 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 return
         await state.clear()
         await execute(message, message.from_user, "/" + command + " " + value, state)
+
+    @dp.message(Navigation.channel_post)
+    async def channel_post(message, state):
+        if not is_admin(message.from_user):
+            await state.clear()
+            return
+        if not any((message.text, message.photo, message.video, message.document,
+                    message.voice, message.audio, message.animation)):
+            await message.answer("Пришли текст, фото, видео, файл или голосовое сообщение.")
+            return
+        channel = comp.setting("channel_id")
+        if not channel:
+            await state.clear()
+            await message.answer("Канал не подключён.")
+            return
+        await state.update_data(post_id=message.message_id, channel_id=channel)
+        await message.copy_to(message.chat.id, reply_markup=inline([
+            [button("📣 Опубликовать", "publish"), button("❌ Отмена", "channel")]]))
 
     return home

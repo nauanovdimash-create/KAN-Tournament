@@ -55,3 +55,20 @@ class CompetitionTests(unittest.TestCase):
         self.assertFalse(self.comp.apply(self.tid, 9999))
         with self.assertRaises(ValueError):
             parse_time("2027-01-01T12:00:00")
+
+    def test_formats_and_channel_setting(self):
+        players = self.store.get_team(1)["players"]
+        solo = self.store.save("Team 1", players[:1], 1001, None)
+        duo = self.store.save("Team 1", players[:2], 1001, None)
+        self.store.review(solo, "approved")
+        self.store.review(duo, "approved")
+        self.assertEqual(len(self.store.by_owner_all(1001)), 3)
+        cup = self.store.create_tournament("Solo", 1)
+        self.assertFalse(self.store.add_entry(cup, duo))
+        self.assertTrue(self.comp.apply(cup, 1001, 42))
+        app = self.comp.applications(cup)[0]
+        self.assertEqual(app["team_id"], solo)
+        self.assertTrue(self.comp.accept(app["id"], 42))
+        self.assertFalse(self.comp.start(cup, 42))
+        self.comp.set_setting("channel_id", "-100123", 42)
+        self.assertEqual(self.comp.setting("channel_id"), "-100123")

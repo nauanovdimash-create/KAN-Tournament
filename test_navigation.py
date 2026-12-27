@@ -37,3 +37,15 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         q = query("ui:cups:0", user=999)
         await navigate(q, State())
         q.message.answer.assert_awaited_once()
+
+    async def test_format_and_channel_permissions(self):
+        navigate = handler(bot.dp.callback_query, "navigate")
+        submit = handler(bot.dp.message, "input_value")
+        state = State()
+        await navigate(query("ui:cupsize:2"), state)
+        await submit(message("Allies Cup", user=42), state)
+        cup = next(t for t in bot.store.tournaments() if t["name"] == "Allies Cup")
+        self.assertEqual(cup["team_size"], 2)
+        q = query("ui:channel", user=999)
+        await navigate(q, State())
+        q.message.answer.assert_not_awaited()

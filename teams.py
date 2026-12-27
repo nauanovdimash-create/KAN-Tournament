@@ -42,7 +42,32 @@ class TeamStore:
             if "archived_owner_id" not in columns:
                 db.execute("ALTER TABLE teams ADD COLUMN archived_owner_id BIGINT")
             self.migrate_archives(db)
+            if "team_size" not in columns:
+                self.migrate_team_sizes_sqlite(db)
             self.create_tournaments(db, "INTEGER PRIMARY KEY AUTOINCREMENT")
+            if "team_size" not in {r["name"] for r in db.execute("PRAGMA table_info(tournaments)")}:
+                db.execute("ALTER TABLE tournaments ADD COLUMN team_size INTEGER NOT NULL DEFAULT 5")
+
+    @staticmethod
+    def migrate_team_sizes_sqlite(db):
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("SELECT * FROM teams").fetchall()
+        db.execute("""CREATE TABLE teams_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, name_key TEXT NOT NULL,
+            owner_id INTEGER NOT NULL, username TEXT, players TEXT NOT NULL,
+            notified INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+            logo TEXT, points INTEGER NOT NULL DEFAULT 0, archived_owner_id BIGINT,
+            team_size INTEGER NOT NULL DEFAULT 5, UNIQUE(owner_id, team_size), UNIQUE(name_key, team_size))""")
+        for r in rows:
+            size = len(json.loads(r["players"]))
+            db.execute("""INSERT INTO teams_new
+                (id,name,name_key,owner_id,username,players,notified,status,logo,points,archived_owner_id,team_size)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (r["id"],r["name"],r["name_key"],r["owner_id"],r["username"],r["players"],r["notified"],
+                 r["status"],r["logo"],r["points"],r["archived_owner_id"],size))
+        db.execute("DROP TABLE teams")
+        db.execute("ALTER TABLE teams_new RENAME TO teams")
 
     @staticmethod
     def migrate_archives(db):
@@ -73,32 +98,41 @@ class TeamStore:
         team["players"] = json.loads(team["players"])
         return team
 
-    def by_owner(self, owner_id):
+    def by_owner(self, owner_id, size=None):
         with closing(self.connect()) as db:
-            return self.decode(db.execute("SELECT * FROM teams WHERE owner_id = ?", (owner_id,)).fetchone())
+            sql = "SELECT * FROM teams WHERE owner_id = ?"
+            params = (owner_id,)
+            if size is not None:
+                sql += " AND team_size = ?"
+                params += (size,)
+            return self.decode(db.execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone())
 
-    def name_exists(self, name):
+    def by_owner_all(self, owner_id):
         with closing(self.connect()) as db:
-            return db.execute("SELECT 1 FROM teams WHERE name_key = ?", (name.casefold(),)).fetchone() is not None
+            return [self.decode(r) for r in db.execute("SELECT * FROM teams WHERE owner_id = ? ORDER BY team_size DESC", (owner_id,))]
+
+    def name_exists(self, name, size=5):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM teams WHERE name_key = ? AND team_size = ?", (name.casefold(), size)).fetchone() is not None
 
     @staticmethod
     def check_players(db, players, exclude_id=0):
         ids = [p["id"].lstrip("0") or "0" for p in players]
-        if len(ids) != 5 or len(set(ids)) != 5:
-            raise ValueError("В составе нужны пять разных игроков")
-        for row in db.execute("SELECT players FROM teams WHERE status <> 'archived' AND id <> ?", (exclude_id,)):
+        if len(ids) not in (1, 2, 5) or len(set(ids)) != len(ids):
+            raise ValueError("В составе нужны 1, 2 или 5 разных игроков")
+        for row in db.execute("SELECT players FROM teams WHERE status <> 'archived' AND id <> ? AND team_size = ?", (exclude_id, len(players))):
             if set(ids) & {p["id"].lstrip("0") or "0" for p in json.loads(row["players"])}:
                 raise ValueError("Игрок уже состоит в другой команде")
 
     def save(self, name, players, owner_id, username, logo=None):
-        if len(players) != 5 or len({p["id"] for p in players}) != 5:
-            raise ValueError("Нужны пять разных игроков")
+        if len(players) not in (1, 2, 5) or len({p["id"] for p in players}) != len(players):
+            raise ValueError("Нужны 1, 2 или 5 разных игроков")
         try:
             with closing(self.connect()) as db, db:
                 self.check_players(db, players)
                 cursor = db.execute(
-                    "INSERT INTO teams (name, name_key, owner_id, username, players, logo) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-                    (name, name.casefold(), owner_id, username, json.dumps(players, ensure_ascii=False), logo),
+                    "INSERT INTO teams (name, name_key, owner_id, username, players, logo, team_size) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (name, name.casefold(), owner_id, username, json.dumps(players, ensure_ascii=False), logo, len(players)),
                 )
                 return cursor.fetchone()["id"]
         except self.integrity_errors as exc:
@@ -183,9 +217,12 @@ class TeamStore:
                                  (value, team_id)).fetchone()
             return row is not None
 
-    def create_tournament(self, name):
+    def create_tournament(self, name, team_size=5):
+        if team_size not in (1, 2, 5):
+            raise ValueError("Неизвестный формат")
         with closing(self.connect()) as db, db:
-            return db.execute("INSERT INTO tournaments (name) VALUES (?) RETURNING id", (name,)).fetchone()["id"]
+            return db.execute("INSERT INTO tournaments (name, team_size) VALUES (?, ?) RETURNING id",
+                              (name, team_size)).fetchone()["id"]
 
     def seed_first_tournament(self):
         with closing(self.connect()) as db, db:
@@ -209,6 +246,10 @@ class TeamStore:
 
     def add_entry(self, tournament_id, team_id):
         with closing(self.connect()) as db, db:
+            cup = db.execute("SELECT team_size FROM tournaments WHERE id = ?", (tournament_id,)).fetchone()
+            team = self.decode(db.execute("SELECT * FROM teams WHERE id = ?", (team_id,)).fetchone())
+            if not cup or not team or len(team["players"]) != cup["team_size"]:
+                return False
             row = db.execute("""INSERT INTO entries (tournament_id, team_id)
                 SELECT tournaments.id, teams.id FROM tournaments CROSS JOIN teams
                 WHERE tournaments.id = ? AND teams.id = ? AND tournaments.active = 1
@@ -239,6 +280,12 @@ class TeamStore:
             return [self.decode(row) for row in db.execute(
                 "SELECT * FROM teams WHERE status = 'approved' ORDER BY id DESC LIMIT 10 OFFSET ?",
                 ((max(1, page) - 1) * 10,))]
+
+    def approved_for_size(self, size, page=1):
+        with closing(self.connect()) as db:
+            return [self.decode(row) for row in db.execute(
+                "SELECT * FROM teams WHERE status = 'approved' AND team_size = ? ORDER BY id DESC LIMIT 10 OFFSET ?",
+                (size, (max(1, page) - 1) * 10))]
 
     def teams_by_status(self, status, page=1):
         if status not in ("approved", "pending", "rejected", "archived"):
@@ -289,7 +336,13 @@ class PostgresTeamStore(TeamStore):
             db.execute("ALTER TABLE teams ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 0")
             db.execute("ALTER TABLE teams ADD COLUMN IF NOT EXISTS archived_owner_id BIGINT")
             self.migrate_archives(db)
+            db.execute("ALTER TABLE teams ADD COLUMN IF NOT EXISTS team_size INTEGER NOT NULL DEFAULT 5")
+            db.execute("ALTER TABLE teams DROP CONSTRAINT IF EXISTS teams_owner_id_key")
+            db.execute("ALTER TABLE teams DROP CONSTRAINT IF EXISTS teams_name_key_key")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS teams_owner_size ON teams(owner_id, team_size)")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS teams_name_size ON teams(name_key, team_size)")
             self.create_tournaments(db, "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY")
+            db.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS team_size INTEGER NOT NULL DEFAULT 5")
 
     def connect(self):
         import psycopg

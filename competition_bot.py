@@ -10,7 +10,7 @@ from teams import parse_player
 
 def register_competition(dp, store, comp, is_admin):
     admin_commands = {"applications", "accept", "decline", "startcup", "schedule", "resolve", "journal", "backup"}
-    commands = admin_commands | {"join", "bracket", "history", "score", "roster", "matches", "mymatches"}
+    commands = admin_commands | {"join", "bracket", "history", "score", "roster", "rosterteam", "matches", "mymatches"}
 
     def label(team_id):
         if team_id is None:
@@ -69,7 +69,7 @@ def register_competition(dp, store, comp, is_admin):
                     if result == "disputed":
                         with closing(store.connect()) as db, db:
                             comp.notice(db, int(os.getenv("ADMIN_ID") or 0),
-                                        f"Спор по матчу #{mid}. /resolve {mid} счёт_A счёт_B")
+                                        f"Спор по матчу #{mid}.")
             elif cmd in ("bracket", "history", "matches"):
                 tid, = numbers(1)
                 tournament = store.tournament(tid)
@@ -88,12 +88,21 @@ def register_competition(dp, store, comp, is_admin):
                     lines.append("Сетка ещё не создана.")
                 for i in range(0, len(lines), 15):
                     await message.answer("\n".join(lines[i:i+15]))
-            elif cmd == "roster":
-                team = store.by_owner(user.id)
+            elif cmd in ("roster", "rosterteam"):
+                if cmd == "rosterteam":
+                    if len(args) < 4 or not args[0].isdigit():
+                        raise ValueError
+                    team = store.get_team(int(args[0]))
+                    if not team or team["owner_id"] != user.id:
+                        await message.answer("Нет доступа к команде.")
+                        return
+                    args = args[1:]
+                else:
+                    team = store.by_owner(user.id)
                 if not team or comp.roster_locked(team["id"]):
                     await message.answer("Состав недоступен для изменения. Команда должна быть вне турниров.")
                     return
-                if len(args) < 3 or args[0] not in ("1", "2", "3", "4", "5"):
+                if len(args) < 3 or args[0] not in tuple(str(i) for i in range(1, len(team["players"]) + 1)):
                     raise ValueError
                 player = parse_player(" ".join(args[1:]))
                 if not player:
