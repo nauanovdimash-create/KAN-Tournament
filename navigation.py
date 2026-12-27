@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from contextvars import ContextVar
+from html import escape
 
 from aiogram import F
 from aiogram.fsm.state import State, StatesGroup
@@ -133,15 +134,21 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
     async def announce_event(message, tid):
         cup = store.tournament(tid)
         channel = comp.setting("channel_id")
-        if not cup or not channel:
+        if not cup or not channel or not comp.registration_open(cup):
             raise ValueError
         me = await message.bot.get_me()
-        text = (f"🏆 {cup['name']}\nФормат: {format_label(cup['team_size'])}\n"
-                f"{cup.get('description') or ''}\nРегистрация до {local_time(cup['registration_until'])}\n"
-                f"Начало: {local_time(cup['starts_at'])}")
+        text = (f"📣 <b>KAN TOURNAMENT · ОТКРЫТ НАБОР</b>\n\n"
+                f"🏆 <b>{escape(cup['name'])}</b>\n"
+                f"🎮 Формат: <b>{format_label(cup['team_size'])}</b>\n")
+        if cup.get("description"):
+            text += f"\n📋 {escape(cup['description'])}\n"
+        text += (f"\n⏳ <b>Регистрация до {local_time(cup['registration_until'])}</b>\n"
+                 f"🗓 Старт матчей: {local_time(cup['starts_at'])}\n\n"
+                 "Собери состав, подай заявку и участвуй в борьбе за первое место! "
+                 "После закрытия регистрации бот опубликует турнирную сетку.")
         link = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
             text="📝 Зарегистрироваться", url=f"https://t.me/{me.username}?start=cup_{tid}")]])
-        await message.bot.send_message(int(channel), text, reply_markup=link)
+        await message.bot.send_message(int(channel), text, reply_markup=link, parse_mode="HTML")
 
     def page_rows(items, page, prefix, label, size=8):
         rows = [[button(label(item), f"{prefix}:{item['id']}")] for item in items]
@@ -185,7 +192,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                          "teamedit", "wizardadmin", "adminrun", "replyto", "days", "hours", "minutes",
                          "channel", "connectchannel", "postchannel", "publish", "cupsize", "regsize",
                          "eventduration", "eventcustom", "eventdelay", "eventpublish", "eventskip", "eventretry",
-                         "eventnew", "eventformat"}
+                         "eventnew", "eventformat", "eventdelete", "eventdelconfirm"}
         if action in admin_actions and not is_admin(user):
             await query.answer("Нет доступа.", show_alert=True)
             return
@@ -347,7 +354,7 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                 if len(cups) > (page+1)*8:
                     rows.append([button("▶️", f"cups:{page+1}")])
                 rows.extend([[button("🎮 Мои матчи", "mymatches")], back()])
-                await send(message, "🏆 Действующие турниры" if subset else "Турниров пока нет.", rows)
+                await send(message, "Выбери турнир для просмотра." if subset else "Турниров пока нет.", rows)
             elif action == "cup":
                 tid = int(args[0])
                 cup = store.tournament(tid)
@@ -492,7 +499,19 @@ def register_navigation(dp, store, comp, is_admin, inline, handlers, menu_items)
                              else button("🔓 Открыть", f"adminrun:topen {tid}")])
                 if not comp.started(tid):
                     rows.append([button("🚀 Создать сетку", f"atconfirm:{tid}")])
+                rows.append([button("🗑 Удалить турнир", f"eventdelete:{tid}")])
                 await send(message, f"{cup['name']} · {format_label(cup['team_size'])}", rows + [back("admincups")])
+            elif action == "eventdelete":
+                tid = int(args[0])
+                cup = store.tournament(tid)
+                if not cup:
+                    return
+                await send(message, f"Удалить «{cup['name']}» навсегда? Заявки, сетка и результаты этого турнира будут удалены.",
+                           [[button("🗑 Да, удалить", f"eventdelconfirm:{tid}")], back(f"atcup:{tid}")])
+            elif action == "eventdelconfirm":
+                tid = int(args[0])
+                deleted = comp.delete_tournament(tid, user.id)
+                await send(message, "Турнир удалён." if deleted else "Турнир уже удалён.", [back("admincups")])
             elif action == "atconfirm":
                 tid = int(args[0])
                 await send(message, "Создать сетку? После этого состав участников фиксируется.",
@@ -715,6 +734,12 @@ async def route_reply(message, state, navigate):
     action = reply_actions.get(message.from_user.id, {}).get(message.text)
     if not action:
         return
+    # Telegram sends reply-keyboard labels as user messages. Remove that
+    # navigation message when possible, then render the selected section.
+    try:
+        await message.bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        pass
 
     class ReplyQuery:
         async def answer(self, *args, **kwargs):

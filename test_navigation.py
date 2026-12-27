@@ -41,6 +41,16 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         await route_reply(msg, State(), bot.nav_navigate)
         msg.answer.assert_awaited_once()
 
+    async def test_delete_tournament_requires_admin_confirmation(self):
+        navigate = handler(bot.dp.callback_query, "navigate")
+        tid = bot.store.create_tournament("Delete test")
+        await navigate(query(f"ui:eventdelconfirm:{tid}", user=999), State())
+        self.assertIsNotNone(bot.store.tournament(tid))
+        await navigate(query(f"ui:eventdelete:{tid}"), State())
+        self.assertIsNotNone(bot.store.tournament(tid))
+        await navigate(query(f"ui:eventdelconfirm:{tid}"), State())
+        self.assertIsNone(bot.store.tournament(tid))
+
     async def test_player_home(self):
         navigate = handler(bot.dp.callback_query, "navigate")
         q = query("ui:cups:0", user=999)

@@ -33,6 +33,10 @@ class Competition:
                 "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             ):
                 db.execute(sql)
+            if isinstance(store, PostgresTeamStore):
+                db.execute("ALTER TABLE notices ADD COLUMN IF NOT EXISTS tournament_id BIGINT")
+            elif "tournament_id" not in {r["name"] for r in db.execute("PRAGMA table_info(notices)")}:
+                db.execute("ALTER TABLE notices ADD COLUMN tournament_id BIGINT")
 
     def setting(self, key):
         with closing(self.store.connect()) as db:
@@ -50,9 +54,10 @@ class Competition:
         db.execute("INSERT INTO audit (actor, action, created) VALUES (?, ?, ?)", (actor, action, utc_now()))
 
     @staticmethod
-    def notice(db, recipient, body):
+    def notice(db, recipient, body, tournament_id=None):
         if recipient and recipient > 0:
-            db.execute("INSERT INTO notices (recipient, body) VALUES (?, ?)", (recipient, body))
+            db.execute("INSERT INTO notices (recipient, body, tournament_id) VALUES (?, ?, ?)",
+                       (recipient, body, tournament_id))
 
     def log_action(self, actor, action):
         with closing(self.store.connect()) as db, db:
@@ -79,7 +84,7 @@ class Competition:
                                (tournament_id, team["id"]))
                     db.execute("UPDATE applications SET status = 'accepted' WHERE id = ?", (row["id"],))
                 label = "Команда зарегистрирована на турнир" if tournament["auto_start"] else "Заявка на турнир"
-                self.notice(db, admin_id, f"{label} #{tournament_id}, команда #{team['id']}.")
+                self.notice(db, admin_id, f"{label} #{tournament_id}, команда #{team['id']}.", tournament_id)
                 self.audit(db, owner_id, f"apply tournament={tournament_id} team={team['id']}")
             return bool(row)
 
@@ -104,11 +109,11 @@ class Competition:
         with closing(self.store.connect()) as db, db:
             db.execute("UPDATE tournaments SET auto_processed = 1 WHERE id = ?", (tid,))
             if not run:
-                self.notice(db, admin_id, f"Регистрация турнира #{tid} завершена. Недостаточно команд для сетки.")
+                self.notice(db, admin_id, f"Регистрация турнира #{tid} завершена. Недостаточно команд для сетки.", tid)
                 channel = db.execute("SELECT value FROM settings WHERE key = 'channel_id'").fetchone()
                 if channel:
-                    db.execute("INSERT INTO notices (recipient, body) VALUES (?, ?)",
-                               (int(channel["value"]), f"🏆 {cup['name']}: регистрация завершена. Недостаточно команд для старта."))
+                    db.execute("INSERT INTO notices (recipient, body, tournament_id) VALUES (?, ?, ?)",
+                               (int(channel["value"]), f"🏆 {cup['name']}: регистрация завершена. Недостаточно команд для старта.", tid))
                 return
             lines = [f"🏆 {cup['name']} · регистрация завершена", f"Начало: {cup['starts_at']} (UTC)"]
             for match in self.matches(tid):
@@ -120,9 +125,9 @@ class Competition:
             channel = db.execute("SELECT value FROM settings WHERE key = 'channel_id'").fetchone()
             if channel:
                 for i in range(0, len(lines), 20):
-                    db.execute("INSERT INTO notices (recipient, body) VALUES (?, ?)",
-                               (int(channel["value"]), "\n".join(lines[i:i+20])))
-            self.notice(db, admin_id, f"Сетка турнира #{tid} готова.")
+                    db.execute("INSERT INTO notices (recipient, body, tournament_id) VALUES (?, ?, ?)",
+                               (int(channel["value"]), "\n".join(lines[i:i+20]), tid))
+            self.notice(db, admin_id, f"Сетка турнира #{tid} готова.", tid)
             self.audit(db, admin_id, f"registration closed tournament={tid}")
 
     def applications(self, tournament_id):
@@ -138,13 +143,26 @@ class Competition:
                 return False
             owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (app["team_id"],)).fetchone()
             if owner:
-                self.notice(db, owner["owner_id"], f"Заявка на турнир #{app['tournament_id']} отклонена.")
+                self.notice(db, owner["owner_id"], f"Заявка на турнир #{app['tournament_id']} отклонена.", app["tournament_id"])
             self.audit(db, actor, f"reject application={app_id}")
             return True
 
     def started(self, tid):
         with closing(self.store.connect()) as db:
             return db.execute("SELECT 1 FROM runs WHERE tournament_id = ?", (tid,)).fetchone() is not None
+
+    def delete_tournament(self, tid, actor):
+        with closing(self.store.connect()) as db, db:
+            cup = db.execute("SELECT name FROM tournaments WHERE id = ?", (tid,)).fetchone()
+            if not cup:
+                return False
+            db.execute("DELETE FROM reports WHERE match_id IN (SELECT id FROM matches WHERE tournament_id = ?)", (tid,))
+            db.execute("DELETE FROM notices WHERE tournament_id = ? AND sent = 0", (tid,))
+            for table in ("matches", "runs", "entries", "applications"):
+                db.execute(f"DELETE FROM {table} WHERE tournament_id = ?", (tid,))
+            db.execute("DELETE FROM tournaments WHERE id = ?", (tid,))
+            self.audit(db, actor, f"delete tournament={tid}")
+            return True
 
     def team_in_matches(self, team_id, active_only=False):
         with closing(self.store.connect()) as db:
@@ -178,7 +196,7 @@ class Competition:
                 return False
             db.execute("UPDATE applications SET status = 'accepted' WHERE id = ?", (app_id,))
             owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (team,)).fetchone()
-            self.notice(db, owner["owner_id"], f"Команда принята на турнир #{tid}.")
+            self.notice(db, owner["owner_id"], f"Команда принята на турнир #{tid}.", tid)
             self.audit(db, actor, f"accept application={app_id}")
             return True
 
@@ -211,7 +229,7 @@ class Competition:
                 if team:
                     owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (team,)).fetchone()
                     self.notice(db, owner["owner_id"], f"Турнир #{tid}, раунд {number}, матч #{row['id']}. " +
-                                ("Автопроход." if not b else "Ожидайте расписание."))
+                                ("Автопроход." if not b else "Ожидайте расписание."), tid)
 
     def advance(self, db, match):
         tid, number = match["tournament_id"], match["round_no"]
@@ -227,7 +245,7 @@ class Competition:
             db.execute("UPDATE runs SET champion_id = ? WHERE tournament_id = ?", (winners[0], tid))
             owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (winners[0],)).fetchone()
             if owner:
-                self.notice(db, owner["owner_id"], f"🏆 Ваша команда победила в турнире #{tid}!")
+                self.notice(db, owner["owner_id"], f"🏆 Ваша команда победила в турнире #{tid}!", tid)
         else:
             db.execute("UPDATE runs SET round_no = ? WHERE tournament_id = ?", (number + 1, tid))
             self.make_round(db, tid, number + 1, winners)
@@ -241,7 +259,7 @@ class Competition:
                     for team_id in (match["a"], match["b"]):
                         owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (team_id,)).fetchone()
                         if owner:
-                            self.notice(db, owner["owner_id"], f"Матч #{match['id']} начнётся в {start} (UTC).")
+                            self.notice(db, owner["owner_id"], f"Матч #{match['id']} начнётся в {start} (UTC).", tid)
 
     @staticmethod
     def valid_score(a, b):
@@ -255,7 +273,7 @@ class Competition:
         for team in (match["a"], match["b"]):
             owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (team,)).fetchone()
             if owner:
-                self.notice(db, owner["owner_id"], f"Матч #{match['id']}: {a}:{b}. Победитель — команда #{winner}.")
+                self.notice(db, owner["owner_id"], f"Матч #{match['id']}: {a}:{b}. Победитель — команда #{winner}.", match["tournament_id"])
         self.advance(db, match)
 
     def report(self, match_id, owner_id, a, b):
@@ -301,7 +319,7 @@ class Competition:
             for team in (match["a"], match["b"]):
                 owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (team,)).fetchone()
                 if owner:
-                    self.notice(db, owner["owner_id"], f"Матч #{match_id} назначен на {time} (UTC).")
+                    self.notice(db, owner["owner_id"], f"Матч #{match_id} назначен на {time} (UTC).", match["tournament_id"])
             self.audit(db, actor, f"schedule match={match_id} time={time}")
             return True
 
@@ -328,7 +346,7 @@ class Competition:
                 for team in (match["a"], match["b"]):
                     owner = db.execute("SELECT owner_id FROM teams WHERE id = ?", (team,)).fetchone()
                     if owner:
-                        self.notice(db, owner["owner_id"], f"Скоро матч #{match['id']}. Время {match['scheduled']} UTC.")
+                        self.notice(db, owner["owner_id"], f"Скоро матч #{match['id']}. Время {match['scheduled']} UTC.", match["tournament_id"])
 
     def notices(self):
         with closing(self.store.connect()) as db:

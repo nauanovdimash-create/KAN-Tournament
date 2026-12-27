@@ -93,3 +93,17 @@ class CompetitionTests(unittest.TestCase):
         self.comp.finish_registration(cup, 42)
         self.assertEqual(self.comp.due_events(), [])
         self.assertEqual(self.comp.matches(tid)[0]["scheduled"], start)
+
+    def test_delete_tournament_cleans_related_data(self):
+        for owner in list(self.owners.values())[:2]:
+            self.comp.apply(self.tid, owner, 42)
+        for app in self.comp.applications(self.tid):
+            self.comp.accept(app["id"], 42)
+        self.comp.start(self.tid, 42)
+        other = self.store.create_tournament("Other")
+        self.assertTrue(self.comp.delete_tournament(self.tid, 42))
+        self.assertIsNone(self.store.tournament(self.tid))
+        self.assertEqual(self.comp.matches(self.tid), [])
+        self.assertEqual(self.comp.applications(self.tid), [])
+        self.assertFalse(any(n["tournament_id"] == self.tid for n in self.comp.notices()))
+        self.assertIsNotNone(self.store.tournament(other))
